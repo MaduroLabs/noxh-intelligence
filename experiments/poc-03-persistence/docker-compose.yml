@@ -1,0 +1,44 @@
+name: noxh-poc03
+
+services:
+  postgres:
+    image: postgres:19
+    environment:
+      POSTGRES_DB: noxh_poc03
+      POSTGRES_USER: poc03
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - noxh-poc03-pgdata:/var/lib/postgresql/data
+    networks:
+      - noxh-poc03-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U poc03 -d noxh_poc03"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  test:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    working_dir: /workspace
+    environment:
+      DATABASE_URL: postgresql+psycopg://poc03@postgres:5432/noxh_poc03
+      ALEMBIC_CONFIG: /workspace/alembic.ini
+    volumes:
+      - .:/workspace
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - noxh-poc03-net
+
+volumes:
+  noxh-poc03-pgdata:
+    name: noxh-poc03-pgdata
+
+networks:
+  noxh-poc03-net:
+    name: noxh-poc03-net
