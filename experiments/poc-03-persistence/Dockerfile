@@ -11,9 +11,9 @@ RUN python -m pip install --no-cache-dir "uv==${UV_VERSION}"
 
 WORKDIR /workspace
 
-COPY pyproject.toml ./
-RUN uv lock && uv sync --group dev
+COPY pyproject.toml uv.lock ./
+RUN uv sync --locked --group dev
 
 COPY . ./
 
-ENTRYPOINT ["uv", "run"]
+ENTRYPOINT ["uv", "run", "--locked"]

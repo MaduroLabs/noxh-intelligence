@@ -10,7 +10,9 @@ services:
     ports:
       - "127.0.0.1:55432:5432"
     volumes:
-      - noxh-poc03-pgdata:/var/lib/postgresql/data
+      # PostgreSQL 18+ images use a major-version-specific PGDATA directory.
+      # Mount the parent directory so upgrades do not cross a mount boundary.
+      - noxh-poc03-pgdata-v19-r2:/var/lib/postgresql
     networks:
       - noxh-poc03-net
     healthcheck:
@@ -26,9 +28,10 @@ services:
     working_dir: /workspace
     environment:
       DATABASE_URL: postgresql+psycopg://poc03@postgres:5432/noxh_poc03
+      POC03_TEST_DATABASE_URL: postgresql+psycopg://poc03@postgres:5432/noxh_poc03
+      POC03_TEST_DB_NAME: noxh_poc03
+      POC03_ALLOW_DESTRUCTIVE_TEST_DB: "1"
       ALEMBIC_CONFIG: /workspace/alembic.ini
-    volumes:
-      - .:/workspace
     depends_on:
       postgres:
         condition: service_healthy
@@ -36,8 +39,8 @@ services:
       - noxh-poc03-net
 
 volumes:
-  noxh-poc03-pgdata:
-    name: noxh-poc03-pgdata
+  noxh-poc03-pgdata-v19-r2:
+    name: noxh-poc03-pgdata-v19-r2
 
 networks:
   noxh-poc03-net:

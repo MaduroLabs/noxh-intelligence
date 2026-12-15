@@ -9,6 +9,7 @@ from alembic.config import Config
 from sqlalchemy import text
 
 from poc03_persistence.db import make_engine
+from poc03_persistence.test_safety import require_dedicated_test_database
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,7 +17,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @pytest.fixture(scope="session")
 def engine():
-    engine = make_engine()
+    test_database_url = require_dedicated_test_database()
+    os.environ["DATABASE_URL"] = test_database_url
+    engine = make_engine(test_database_url)
     cfg = Config(os.environ.get("ALEMBIC_CONFIG", str(ROOT / "alembic.ini")))
     command.upgrade(cfg, "head")
     yield engine
@@ -24,7 +27,10 @@ def engine():
 
 
 @pytest.fixture(autouse=True)
-def clean_before_test(engine):
+def clean_before_test(request):
+    if "engine" not in request.fixturenames:
+        return
+    engine = request.getfixturevalue("engine")
     with engine.begin() as conn:
         conn.execute(
             text(

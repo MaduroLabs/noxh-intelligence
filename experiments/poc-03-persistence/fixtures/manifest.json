@@ -1,0 +1,28 @@
+{
+  "fixture_set": "poc-03-synthetic-identity-provenance-v1",
+  "classification": "synthetic",
+  "license_note": "Generated test data; no real person, credential, PII, or production evidence.",
+  "source_reference": "Inline values in tests/test_identity_and_provenance.py",
+  "scenarios": [
+    {"id": "POC03-01", "test": "test_multiple_observations_of_a_create_one_content_version", "expected": "one content version, multiple observations and links"},
+    {"id": "POC03-02", "test": "test_a_b_a_creates_two_versions_and_three_observations", "expected": "A is reused after B and a new observation is retained"},
+    {"id": "POC03-03", "test": "test_retry_same_observation_key_is_idempotent", "expected": "same observation key does not duplicate or silently change payload"},
+    {"id": "POC03-04", "test": "test_native_id_keeps_identity_when_url_changes", "expected": "native ID keeps Source Item identity across URL change"},
+    {"id": "POC03-05", "test": "test_same_content_on_two_sources_does_not_share_source_item_identity", "expected": "same native ID on different sources stays distinct"},
+    {"id": "POC03-06", "test": "test_raw_hash_difference_and_normalized_equivalence_are_separate_layers", "expected": "raw/content versions remain distinct while normalized hash may match"},
+    {"id": "POC03-07", "test": "test_parser_or_normalizer_change_does_not_change_content_version_identity", "expected": "same content version supports multiple normalizer versions and idempotent retry"},
+    {"id": "POC03-08", "test": "test_fetch_failure_retains_source_entry_point_run_and_locator_without_item_or_raw", "expected": "failure remains traceable without fabricated identity"},
+    {"id": "POC03-09", "test": "test_delayed_source_item_and_content_link_are_audited_without_rewriting_observation_history", "expected": "late identity resolution is audited and observed_at is preserved"},
+    {"id": "POC03-10", "test": "test_concurrent_source_item_insert_keeps_one_business_identity", "expected": "concurrent insert resolves to one Source Item"},
+    {"id": "POC03-11", "test": "test_evidence_anchor_rejects_cross_source_provenance", "expected": "service and database reject cross-source evidence/entry links"},
+    {"id": "POC03-12", "test": "test_purged_raw_remains_explicitly_unavailable_without_fake_provenance", "expected": "purge preserves metadata, anchor, availability state, and audit"},
+    {"id": "POC03-13", "test": "test_rollback_does_not_leave_partial_structured_metadata", "expected": "transaction rollback leaves no partial Source Item"},
+    {"id": "POC03-14", "test": "test_migration_upgrade_downgrade_upgrade", "expected": "Alembic upgrade/downgrade/upgrade recreates required schema"}
+  ],
+  "remediation_regressions": [
+    "test_raw_unavailable_missing_and_concurrent_purge_are_idempotent",
+    "tests/test_safety.py::test_destructive_operations_require_explicit_opt_in",
+    "tests/test_safety.py::test_database_name_guard_does_not_rely_on_hostname",
+    "tests/test_safety.py::test_only_dedicated_poc_database_is_accepted"
+  ]
+}
