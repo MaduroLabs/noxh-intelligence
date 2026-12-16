@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass
 from hashlib import sha256
@@ -35,13 +36,14 @@ from .contracts import (
     ListingItem,
     ParsedDocument,
 )
-from .ledger import record_item, set_checkpoint
+from .ledger import collection_item_ledger, record_item, set_checkpoint
 from .parser import ParseFailure, ParserIsolator
 from .raw_store import LocalFilesystemRawEvidenceStore, RawArtifact, RawStoreError
 
 
 @dataclass(frozen=True)
 class _CachedRepresentation:
+    stable_item_key: str
     payload: bytes
     content_type: str
     etag: str | None
@@ -73,6 +75,8 @@ class CollectionPipeline:
         self.raw_store = raw_store
         self.mode = mode
         self.parser = parser or ParserIsolator()
+        # Cache identity is the source-scoped stable item, not the locator.
+        # Different items may legitimately share a locator during a run.
         self.validators: dict[str, tuple[str | None, str | None]] = {}
         self._representations: dict[str, _CachedRepresentation] = {}
         self._requests_used = 0
@@ -82,6 +86,158 @@ class CollectionPipeline:
         self.observed_at = conn.execute(
             select(collection_run.c.started_at).where(collection_run.c.id == collection_run_id)
         ).scalar_one()
+        self._restore_cached_representations()
+
+    def _restore_cached_representations(self) -> None:
+        """Restore completed representations so conditional GET survives a new run.
+
+        Validators are only safe to publish after the parent item and all of its
+        attachments are complete. The ledger records that state, while the raw
+        store remains the source of truth for verifying the representation bytes.
+        If an older raw reference is unavailable, try an older completed row
+        rather than publishing an unverifiable validator.
+        """
+        rows = self.conn.execute(
+            select(
+                collection_item_ledger.c.stable_item_key,
+                collection_item_ledger.c.collection_run_id,
+                collection_item_ledger.c.locator,
+                collection_item_ledger.c.disposition,
+                collection_item_ledger.c.unresolved_gap,
+                collection_item_ledger.c.error_code,
+                collection_item_ledger.c.etag,
+                collection_item_ledger.c.last_modified,
+                collection_item_ledger.c.source_item_id,
+                collection_item_ledger.c.observation_id,
+                collection_item_ledger.c.content_version_id,
+                raw_evidence.c.storage_key,
+                raw_evidence.c.raw_hash,
+                raw_evidence.c.size_bytes,
+                raw_evidence.c.content_type,
+                raw_evidence.c.availability_state,
+            )
+            .select_from(
+                collection_item_ledger
+                .join(collection_run, collection_item_ledger.c.collection_run_id == collection_run.c.id)
+                .outerjoin(observation, collection_item_ledger.c.observation_id == observation.c.id)
+                .outerjoin(raw_evidence, observation.c.raw_evidence_id == raw_evidence.c.id)
+            )
+            .where(
+                collection_item_ledger.c.source_id == self.source_id,
+                collection_run.c.entry_point_id == self.entry_point_id,
+                collection_run.c.run_mode == self.mode.value,
+                collection_item_ledger.c.item_kind == "content",
+            )
+            .order_by(
+                collection_item_ledger.c.updated_at.desc(),
+                collection_run.c.started_at.desc(),
+                collection_item_ledger.c.id.desc(),
+            )
+        ).mappings()
+
+        # A newer failure/unresolved row is authoritative. Never resurrect an
+        # older representation merely because it has a usable validator.
+        latest_by_item: dict[str, dict] = {}
+        for row in rows:
+            latest_by_item.setdefault(row["stable_item_key"], row)
+
+        for row in latest_by_item.values():
+            stable_item_key = row["stable_item_key"]
+            if (
+                row["unresolved_gap"] != "false"
+                or row["disposition"] not in {
+                    ItemDisposition.OBSERVED.value,
+                    ItemDisposition.NOT_MODIFIED.value,
+                }
+                or row["error_code"] is not None
+            ):
+                continue
+            if not all(
+                row[key] is not None
+                for key in (
+                    "source_item_id",
+                    "observation_id",
+                    "content_version_id",
+                    "storage_key",
+                    "raw_hash",
+                    "size_bytes",
+                )
+            ):
+                continue
+            if row["etag"] is None and row["last_modified"] is None:
+                continue
+            payload = self._read_verified_raw(row)
+            if payload is None or not self._attachments_are_complete(
+                parent_observation_id=row["observation_id"],
+                parent_stable_item_key=stable_item_key,
+            ):
+                continue
+            cached = _CachedRepresentation(
+                stable_item_key=stable_item_key,
+                payload=payload,
+                content_type=row["content_type"] or "application/octet-stream",
+                etag=row["etag"],
+                last_modified=row["last_modified"],
+                source_item_id=row["source_item_id"],
+                observation_id=row["observation_id"],
+                content_version_id=row["content_version_id"],
+                raw_reference=row["storage_key"],
+            )
+            self._representations[stable_item_key] = cached
+            self.validators[stable_item_key] = (cached.etag, cached.last_modified)
+
+    def _read_verified_raw(self, row) -> bytes | None:
+        if row["availability_state"] != "available":
+            return None
+        try:
+            payload = self.raw_store.read_storage_key(row["storage_key"])
+        except RawStoreError:
+            return None
+        if len(payload) != row["size_bytes"] or digest(payload) != row["raw_hash"]:
+            return None
+        return payload
+
+    def _attachments_are_complete(
+        self, *, parent_observation_id: UUID, parent_stable_item_key: str
+    ) -> bool:
+        rows = self.conn.execute(
+            select(
+                collection_item_ledger.c.disposition,
+                collection_item_ledger.c.unresolved_gap,
+                observation.c.raw_evidence_id,
+                raw_evidence.c.storage_key,
+                raw_evidence.c.raw_hash,
+                raw_evidence.c.size_bytes,
+                raw_evidence.c.availability_state,
+            )
+            .select_from(
+                collection_item_ledger
+                .outerjoin(observation, collection_item_ledger.c.observation_id == observation.c.id)
+                .outerjoin(raw_evidence, observation.c.raw_evidence_id == raw_evidence.c.id)
+            )
+            .where(
+                collection_item_ledger.c.source_id == self.source_id,
+                collection_item_ledger.c.item_kind == "attachment",
+                collection_item_ledger.c.parent_stable_item_key == parent_stable_item_key,
+                collection_item_ledger.c.parent_observation_id == parent_observation_id,
+            )
+        ).mappings()
+        for row in rows:
+            if (
+                row["disposition"] != ItemDisposition.OBSERVED.value
+                or row["unresolved_gap"] != "false"
+                or row["raw_evidence_id"] is None
+                or row["storage_key"] is None
+                or row["raw_hash"] is None
+                or row["size_bytes"] is None
+                or self._read_verified_raw(row) is None
+            ):
+                return False
+        return True
+
+    def _invalidate_cached_representation(self, item: ListingItem) -> None:
+        self.validators.pop(item.stable_item_key, None)
+        self._representations.pop(item.stable_item_key, None)
 
     @staticmethod
     def _stable_raw_key(source_key: str, stable_item_key: str, kind: str, payload: bytes) -> str:
@@ -152,11 +308,19 @@ class CollectionPipeline:
         failure_reason: str | None,
         logical_identity: str,
     ) -> UUID:
-        full_identity = (
-            f"poc01:logical-observation:v1:{self.source_id}:{self.collection_run_id}:"
-            f"{logical_identity}"
+        identity_payload = json.dumps(
+            {
+                "namespace": "poc01:logical-observation:v2",
+                "source_id": str(self.source_id),
+                "collection_run_id": str(self.collection_run_id),
+                "stable_item_key": item.stable_item_key,
+                "logical_identity": logical_identity,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
         )
-        observation_key = f"poc01:observation:v1:{digest(full_identity)}"
+        observation_key = f"poc01:observation:v2:{digest(identity_payload)}"
         return get_or_create_observation(
             self.conn,
             ObservationInput(
@@ -430,6 +594,7 @@ class CollectionPipeline:
             return AttachmentResult(stable_item_key, result.disposition, result.failure, result.observation_id, unresolved_gap=True, error_detail=result.error_detail)
         try:
             self.adapter.authorize(self.mode, "pdf_attachment")
+            self.adapter.validate_source_locator(attachment_url)
         except AdapterFailure as exc:
             result = self._record_failure(**base_failure_kwargs, failure=exc.failure, detail=exc.detail)
             return AttachmentResult(stable_item_key, result.disposition, result.failure, result.observation_id, unresolved_gap=True, error_detail=result.error_detail)
@@ -550,24 +715,43 @@ class CollectionPipeline:
             self.adapter.authorize(self.mode, "detail")
         except AdapterFailure as exc:
             return self._record_failure(item=item, locator=locator, failure=exc.failure, detail=exc.detail)
-        etag, last_modified = self.validators.get(locator, (None, None))
-        detail = await self.adapter.fetch_detail(
-            item,
-            mode=self.mode,
-            etag=etag,
-            last_modified=last_modified,
-            request_budget=self._remaining_requests(),
-        )
+        etag, last_modified = self.validators.get(item.stable_item_key, (None, None))
+        try:
+            detail = await self.adapter.fetch_detail(
+                item,
+                mode=self.mode,
+                etag=etag,
+                last_modified=last_modified,
+                request_budget=self._remaining_requests(),
+            )
+        except AdapterFailure as exc:
+            self._invalidate_cached_representation(item)
+            return self._record_failure(
+                item=item,
+                locator=locator,
+                failure=exc.failure,
+                detail=exc.detail,
+                response=exc.response,
+            )
         self._consume_fetch(detail)
         if detail.status_code == 304:
-            cached = self._representations.get(locator)
+            cached = self._representations.get(item.stable_item_key)
             cached_payload: bytes | None = None
             if cached is not None:
                 try:
                     cached_payload = self.raw_store.read_storage_key(cached.raw_reference)
                 except RawStoreError:
                     cached_payload = None
-            if cached is None or cached_payload != cached.payload:
+            cache_is_valid = (
+                cached is not None
+                and cached_payload == cached.payload
+                and self._attachments_are_complete(
+                    parent_observation_id=cached.observation_id,
+                    parent_stable_item_key=item.stable_item_key,
+                )
+            )
+            if not cache_is_valid:
+                self._invalidate_cached_representation(item)
                 # A validator is not evidence of completed processing.  If the
                 # previous representation is missing/corrupt, recover with an
                 # unconditional fetch; a second 304 remains unresolved.
@@ -626,6 +810,7 @@ class CollectionPipeline:
                     coverage_state="covered",
                 )
         if not detail.ok:
+            self._invalidate_cached_representation(item)
             return self._record_failure(
                 item=item,
                 locator=locator,
@@ -647,6 +832,7 @@ class CollectionPipeline:
             raw_id = self._raw_metadata_id(raw_artifact, detail.content, detail.content_type or "application/octet-stream")
             raw_reference = raw_artifact.storage_key
         except RawStoreError as exc:
+            self._invalidate_cached_representation(item)
             return self._record_failure(
                 item=item,
                 locator=detail.url,
@@ -662,6 +848,7 @@ class CollectionPipeline:
                 base_url=detail.url,
             )
         except ParseFailure as exc:
+            self._invalidate_cached_representation(item)
             return self._record_failure(
                 item=item,
                 locator=detail.url,
@@ -694,6 +881,8 @@ class CollectionPipeline:
             )
         unresolved_attachments = any(result.unresolved_gap for result in attachment_results)
         attachment_coverage = "complete" if not unresolved_attachments else "partial"
+        if unresolved_attachments:
+            self._invalidate_cached_representation(item)
         parent_error = None if not unresolved_attachments else "attachment_unresolved"
         parent_error_detail = None if not unresolved_attachments else "; ".join(
             f"{result.stable_item_key}: {result.failure.value}" for result in attachment_results if result.unresolved_gap
@@ -719,8 +908,9 @@ class CollectionPipeline:
         )
         self._mark_processed(item.stable_item_key, resolved=not unresolved_attachments)
         if not unresolved_attachments:
-            self.validators[locator] = (detail.etag, detail.last_modified)
-            self._representations[locator] = _CachedRepresentation(
+            self.validators[item.stable_item_key] = (detail.etag, detail.last_modified)
+            self._representations[item.stable_item_key] = _CachedRepresentation(
+                stable_item_key=item.stable_item_key,
                 payload=detail.content,
                 content_type=detail.content_type or "application/octet-stream",
                 etag=detail.etag,

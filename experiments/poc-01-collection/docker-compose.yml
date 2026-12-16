@@ -10,9 +10,8 @@ services:
     ports:
       - "127.0.0.1:55433:5432"
     volumes:
-      # Fresh Ubuntu x86-64 validation volume; do not reuse a Mac/recovery volume.
-      # Fresh volume after POC-01 ledger schema remediation; do not reuse r1.
-      - noxh-poc01-pgdata-v19-ubuntu-x86-r2:/var/lib/postgresql
+      # Fresh Mac ARM64 remediation volume; do not reuse Mac/recovery/Ubuntu volumes.
+      - noxh-poc01-pgdata-v19-arm64-final-r1:/var/lib/postgresql
     networks:
       - noxh-poc01-net
     healthcheck:
@@ -40,8 +39,8 @@ services:
       - noxh-poc01-net
 
 volumes:
-  noxh-poc01-pgdata-v19-ubuntu-x86-r2:
-    name: noxh-poc01-pgdata-v19-ubuntu-x86-r2
+  noxh-poc01-pgdata-v19-arm64-final-r1:
+    name: noxh-poc01-pgdata-v19-arm64-final-r1
 
 networks:
   noxh-poc01-net:

@@ -11,15 +11,10 @@ from sqlalchemy import (
     MetaData,
     String,
     Table,
-    and_,
-    or_,
     Text,
     UniqueConstraint,
     Uuid,
-    create_engine,
-    insert,
     select,
-    update,
 )
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -173,15 +168,19 @@ def set_checkpoint(
     unresolved_gap: bool,
     resolved_stable_item_keys: set[str] | None = None,
 ) -> UUID:
-    resolved_stable_item_keys = resolved_stable_item_keys or set()
     unresolved_dispositions = {
         "failed_retryable",
         "blocked",
         "needs_review",
         "not_found",
     }
-    prior_rows = conn.execute(
-        select(collection_item_ledger.c.stable_item_key)
+    historical_rows = conn.execute(
+        select(
+            collection_item_ledger.c.stable_item_key,
+            collection_item_ledger.c.unresolved_gap,
+            collection_item_ledger.c.disposition,
+            collection_item_ledger.c.error_code,
+        )
         .select_from(
             collection_item_ledger.join(
                 collection_run,
@@ -192,17 +191,26 @@ def set_checkpoint(
             collection_run.c.source_id == source_id,
             collection_run.c.entry_point_id == entry_point_id,
             collection_run.c.run_mode == mode,
-            or_(
-                collection_item_ledger.c.unresolved_gap == "true",
-                collection_item_ledger.c.disposition.in_(unresolved_dispositions),
-                collection_item_ledger.c.error_code.is_not(None),
-            ),
         )
-    ).scalars()
-    unresolved_from_prior_run = any(
-        stable_key not in resolved_stable_item_keys for stable_key in prior_rows
+        .order_by(
+            collection_item_ledger.c.updated_at.desc(),
+            collection_run.c.started_at.desc(),
+            collection_item_ledger.c.id.desc(),
+        )
+    ).mappings()
+    latest_by_item: dict[str, dict] = {}
+    for row in historical_rows:
+        latest_by_item.setdefault(row["stable_item_key"], row)
+    unresolved_from_latest = any(
+        row["unresolved_gap"] == "true"
+        or row["disposition"] in unresolved_dispositions
+        or row["error_code"] is not None
+        for row in latest_by_item.values()
     )
-    unresolved_gap = unresolved_gap or unresolved_from_prior_run
+    # resolved_stable_item_keys remains accepted for caller compatibility, but
+    # latest ledger disposition is authoritative and prevents old gaps from
+    # being resurrected by a later run that processes a different item.
+    unresolved_gap = unresolved_gap or unresolved_from_latest
     if unresolved_gap and coverage_state == "covered":
         coverage_state = "partial"
     checkpoint_id = uuid4()

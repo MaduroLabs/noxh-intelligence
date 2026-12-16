@@ -33,7 +33,7 @@ docker compose run --rm test pytest
 docker compose stop postgres
 ```
 
-Compose dùng database dedicated `noxh_poc03`, user `poc03`, volume riêng `noxh-poc01-pgdata-v19-ubuntu-x86-r2` cho Ubuntu remediation và port loopback `127.0.0.1:55433`. Pytest kế thừa safety guard POC-03; `TRUNCATE`/Alembic chỉ được phép khi có `POC03_ALLOW_DESTRUCTIVE_TEST_DB=1` và đúng database/user/endpoint. Không dùng `docker compose down -v`; không xóa volume PoC hoặc volume dự án khác.
+Compose dùng database dedicated `noxh_poc03`, user `poc03`, volume fresh Mac ARM64 `noxh-poc01-pgdata-v19-arm64-final-r1` và port loopback `127.0.0.1:55433`. Pytest kế thừa safety guard POC-03; `TRUNCATE`/Alembic chỉ được phép khi có `POC03_ALLOW_DESTRUCTIVE_TEST_DB=1` và đúng database/user/endpoint. Không dùng `docker compose down -v`; không xóa volume PoC hoặc volume dự án khác.
 
 Dockerfile dùng `uv sync --locked`; test command dùng `uv run --locked`. Sau khi đổi code, build lại image vì source được copy vào image, không bind-mount workspace.
 

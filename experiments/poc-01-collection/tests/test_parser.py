@@ -83,6 +83,29 @@ def test_scan_pdf_is_a_fallback_disposition_not_fake_text():
     assert error.value.failure == FailureClass.SCAN_DETECTED
 
 
+def test_multi_page_blank_pdf_is_detected_from_extractable_text_not_separators():
+    with pytest.raises(ParseFailure) as error:
+        ParserIsolator().parse(
+            make_scan_pdf(page_count=2),
+            content_type="application/pdf",
+            base_url="https://datafiles.hanoi.gov.vn/scan.pdf",
+        )
+    assert error.value.failure == FailureClass.SCAN_DETECTED
+
+
+def test_mixed_text_and_blank_pages_keep_offsets_and_quote_boundaries():
+    document = ParserIsolator().parse(
+        make_text_pdf("ignored", "Extractable page", blank_first=True),
+        content_type="application/pdf",
+        base_url="https://datafiles.hanoi.gov.vn/mixed.pdf",
+    )
+    assert document.scan_detected is False
+    assert document.pages[0].text == ""
+    assert document.pages[1].text == "Extractable page"
+    for page in document.pages:
+        assert document.normalized_text[page.char_start : page.char_end] == page.text
+
+
 def test_malformed_and_content_type_mismatch_are_rejected():
     parser = ParserIsolator()
     with pytest.raises(ParseFailure) as malformed:

@@ -8,7 +8,12 @@ import pytest
 
 from poc01_collection.contracts import FailureClass
 from poc01_collection.fetcher import AsyncRateLimiter, HTTPFetcher
-from poc01_collection.security import URLPolicyError, URLSecurityPolicy, _PinnedDNSBackend, _is_forbidden_address
+from poc01_collection.security import (
+    URLPolicyError,
+    URLSecurityPolicy,
+    _PinnedDNSBackend,
+    _is_forbidden_address,
+)
 
 
 def test_external_policy_blocks_private_and_local_addresses(official_policy):
@@ -78,6 +83,13 @@ def test_local_redirect_is_validated_per_hop(fixture_server, local_policy):
     result = asyncio.run(fetcher.get(f"{base}/redirect-invalid"))
     assert result.failure == FailureClass.REDIRECT_REJECTED
     assert "localhost" in (result.error_detail or "")
+
+
+def test_malformed_redirect_is_typed_without_leaking_or_raising(fixture_server, local_policy):
+    base, _ = fixture_server
+    result = asyncio.run(HTTPFetcher(local_policy).get(f"{base}/redirect-malformed"))
+    assert result.failure == FailureClass.REDIRECT_REJECTED
+    assert "<invalid-url>" in (result.error_detail or "")
 
 
 def test_fetcher_streaming_limit_status_classification_and_etag(fixture_server, local_policy):

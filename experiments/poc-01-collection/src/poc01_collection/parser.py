@@ -150,7 +150,10 @@ def _pdf_document(
         for key, value in reader.metadata.items():
             if value is not None:
                 metadata[str(key).lstrip("/")] = normalize_text(str(value))
-    scan_detected = not normalized
+    # Page separators are provenance structure, not extractable text. A
+    # multi-page blank/image-only PDF therefore remains a scan even though
+    # normalized_text contains the separators between pages.
+    scan_detected = not any(chunks)
     signature = "pdf\n" + normalized + f"\npages:{page_count}"
     return ParsedDocument(
         document_kind="pdf",

@@ -48,12 +48,22 @@ class GenericHTMLSourceAdapter(SourceAdapter):
         self.policy = policy
         self.capability = capability
         self.fetcher = fetcher
+        # The fetcher enforces this allowlist again for every redirect hop,
+        # before its URLSecurityPolicy performs DNS/socket validation.
+        self.fetcher.source_allowed_hosts = frozenset(policy.allowed_hosts)
         self.parser = parser or ParserIsolator()
         if policy.request_interval_seconds > 0:
             self.fetcher.rate_limiter = AsyncRateLimiter(policy.request_interval_seconds)
 
-    def _validate_source_locator(self, locator: str) -> None:
-        host = (urlsplit(locator).hostname or "").rstrip(".").lower()
+    def validate_source_locator(self, locator: str) -> None:
+        try:
+            parsed = urlsplit(locator)
+            host = (parsed.hostname or "").rstrip(".").lower()
+        except ValueError as exc:
+            raise AdapterFailure(
+                FailureClass.INVALID_URL,
+                "source locator has invalid URL syntax",
+            ) from exc
         if host not in self.policy.allowed_hosts:
             raise AdapterFailure(
                 FailureClass.SOURCE_POLICY_BLOCKED,
@@ -108,7 +118,7 @@ class GenericHTMLSourceAdapter(SourceAdapter):
         request_budget: int | None = None,
     ) -> ListingDiscovery:
         self.authorize(mode, "listing")
-        self._validate_source_locator(listing_url)
+        self.validate_source_locator(listing_url)
         result = await self.fetcher.get(
             listing_url,
             max_response_bytes=self.policy.max_response_bytes,
@@ -149,7 +159,7 @@ class GenericHTMLSourceAdapter(SourceAdapter):
     ) -> FetchResult:
         self.authorize(mode, "detail")
         locator = item.detail_locator or item.locator
-        self._validate_source_locator(locator)
+        self.validate_source_locator(locator)
         return await self.fetcher.get(
             locator,
             etag=etag,
@@ -177,7 +187,7 @@ class GenericHTMLSourceAdapter(SourceAdapter):
         except ParseFailure as exc:
             raise AdapterFailure(exc.failure, exc.detail) from exc
         for attachment in document.attachments:
-            self._validate_source_locator(attachment.url)
+            self.validate_source_locator(attachment.url)
         return document.attachments
 
     async def ingest_manual(

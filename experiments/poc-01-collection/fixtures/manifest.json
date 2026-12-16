@@ -79,6 +79,16 @@
   ],
   "remediation_scenarios": [
     {
+      "scenario_id": "observation-identity-collision",
+      "tests": [
+        "tests/test_collection_pipeline.py::test_distinct_items_with_same_html_bytes_have_distinct_observations",
+        "tests/test_collection_pipeline.py::test_distinct_pdf_items_with_same_bytes_have_distinct_observations",
+        "tests/test_collection_pipeline.py::test_distinct_listing_resources_with_same_bytes_have_distinct_observations",
+        "tests/test_collection_pipeline.py::test_successful_replay_same_logical_execution_is_immutable_and_idempotent"
+      ],
+      "invariants": ["stable_item_in_observation_identity", "same_item_retry_idempotent", "no_anchor_collision"]
+    },
+    {
       "scenario_id": "attachment-identity-partial-failure",
       "test": "tests/test_collection_pipeline.py::test_multiple_attachments_have_independent_identity_and_partial_coverage",
       "invariants": ["separate_attachment_observation_keys", "parent_provenance", "unresolved_gap", "partial_checkpoint"]
@@ -104,6 +114,7 @@
       "scenario_id": "source-policy-and-http-boundary",
       "tests": [
         "tests/test_collection_pipeline.py::test_unapproved_official_source_is_fail_closed_before_any_outbound_request",
+        "tests/test_collection_pipeline.py::test_attachment_host_is_checked_against_source_policy_before_fetch",
         "tests/test_security_and_fetch.py::test_error_response_body_is_bounded",
         "tests/test_security_and_fetch.py::test_total_deadline_bounds_slow_stream",
         "tests/test_security_and_fetch.py::test_dns_and_protocol_failures_are_typed"
@@ -115,11 +126,15 @@
       "tests": [
         "tests/test_collection_pipeline.py::test_parser_failure_does_not_publish_validator_and_retry_fetches_200",
         "tests/test_collection_pipeline.py::test_storage_failure_does_not_publish_validator_and_retry_fetches_200",
+        "tests/test_collection_pipeline.py::test_conditional_representation_is_restored_for_a_new_collection_run",
+        "tests/test_collection_pipeline.py::test_newer_failure_invalidates_old_validator_before_retry",
+        "tests/test_collection_pipeline.py::test_same_locator_keeps_conditional_cache_separate_by_stable_item",
+        "tests/test_collection_pipeline.py::test_corrupt_attachment_evidence_blocks_conditional_shortcut",
         "tests/test_collection_pipeline.py::test_304_without_valid_previous_representation_triggers_unconditional_recovery",
         "tests/test_collection_pipeline.py::test_304_with_corrupt_previous_representation_triggers_unconditional_recovery",
         "tests/test_collection_pipeline.py::test_attachment_gap_prevents_validator_and_304_shortcut"
       ],
-      "invariants": ["validator_after_processing", "304_requires_representation", "attachment_gap_preserved"]
+      "invariants": ["validator_after_processing", "304_requires_representation", "attachment_gap_preserved", "latest_representation_state"]
     },
     {
       "scenario_id": "raw-storage-integrity",
@@ -132,8 +147,22 @@
     },
     {
       "scenario_id": "parser-provenance-and-limits",
-      "tests": ["tests/test_parser.py::test_pdf_page_and_output_limits_fail_before_unbounded_extraction"],
-      "invariants": ["page_separator_offsets", "substring_matches_page_text", "max_pages", "output_budget"]
+      "tests": [
+        "tests/test_parser.py::test_pdf_page_and_output_limits_fail_before_unbounded_extraction",
+        "tests/test_parser.py::test_multi_page_blank_pdf_is_detected_from_extractable_text_not_separators",
+        "tests/test_parser.py::test_mixed_text_and_blank_pages_keep_offsets_and_quote_boundaries"
+      ],
+      "invariants": ["page_separator_offsets", "substring_matches_page_text", "max_pages", "output_budget", "scan_uses_extractable_text"]
+    },
+    {
+      "scenario_id": "historical-gap-and-typed-adapter-failure",
+      "tests": [
+        "tests/test_collection_pipeline.py::test_resolved_historical_gap_does_not_resurrect_in_later_run",
+        "tests/test_collection_pipeline.py::test_malformed_locator_is_recorded_as_typed_item_failure",
+        "tests/test_collection_pipeline.py::test_source_policy_mismatch_is_recorded_without_outbound_request",
+        "tests/test_collection_pipeline.py::test_source_policy_is_applied_to_redirect_hops"
+      ],
+      "invariants": ["latest_gap_disposition", "typed_locator_failure", "redirect_host_allowlist"]
     }
   ],
   "recovery_note": "Four HTML fixtures reconstructed from uploaded test contracts, not original Mac bytes. Generated PDF original digests are recorded separately and need re-verification."

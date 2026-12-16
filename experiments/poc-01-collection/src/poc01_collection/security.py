@@ -15,9 +15,15 @@ class URLPolicyError(ValueError):
 
 
 def redact_url(url: str) -> str:
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return "<invalid-url>"
     host = parsed.hostname or ""
-    port = f":{parsed.port}" if parsed.port else ""
+    try:
+        port = f":{parsed.port}" if parsed.port else ""
+    except ValueError:
+        port = ""
     return f"{parsed.scheme}://{host}{port}{parsed.path or '/'}"
 
 

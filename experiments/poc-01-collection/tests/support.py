@@ -6,7 +6,12 @@ from pypdf import PdfWriter
 from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
 
-def make_text_pdf(text: str = "Dự án A — trang một", second: str = "Trang hai") -> bytes:
+def make_text_pdf(
+    text: str = "Dự án A — trang một",
+    second: str = "Trang hai",
+    *,
+    blank_first: bool = False,
+) -> bytes:
     writer = PdfWriter()
     font = DictionaryObject(
         {
@@ -16,8 +21,10 @@ def make_text_pdf(text: str = "Dự án A — trang một", second: str = "Trang
         }
     )
     font_ref = writer._add_object(font)
-    for value in (text, second):
+    for index, value in enumerate((text, second)):
         page = writer.add_blank_page(width=612, height=792)
+        if blank_first and index == 0:
+            continue
         resources = DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref})})
         page[NameObject("/Resources")] = resources
         stream = DecodedStreamObject()
@@ -29,9 +36,10 @@ def make_text_pdf(text: str = "Dự án A — trang một", second: str = "Trang
     return output.getvalue()
 
 
-def make_scan_pdf() -> bytes:
+def make_scan_pdf(page_count: int = 1) -> bytes:
     writer = PdfWriter()
-    writer.add_blank_page(width=612, height=792)
+    for _ in range(page_count):
+        writer.add_blank_page(width=612, height=792)
     output = BytesIO()
     writer.write(output)
     return output.getvalue()

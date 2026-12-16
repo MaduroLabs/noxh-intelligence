@@ -25,7 +25,7 @@ docker compose run --rm test pytest
 
 Service `test` chạy code đã được copy vào image, không bind-mount workspace. Cách này vẫn hoạt động khi workspace nằm trên ổ ngoài chưa được Docker Desktop share; sau khi sửa code cần chạy lại `docker compose build test`.
 
-PostgreSQL chỉ bind vào `127.0.0.1:55432`. Volume remediation hiện tại trên Ubuntu là `noxh-poc03-pgdata-v19-ubuntu-x86-r2` và thuộc PoC-03; được giữ lại khi chạy `docker compose down`. Các volume recovery/Mac cũ được giữ nguyên, không migrate âm thầm. Không dùng `docker compose down -v` nếu chưa muốn xóa dữ liệu PoC.
+PostgreSQL chỉ bind vào `127.0.0.1:55432`. Volume final remediation hiện tại trên Mac ARM64 là `noxh-poc03-pgdata-v19-arm64-final-r1` và thuộc PoC-03; được giữ lại khi chạy `docker compose down`. Các volume recovery/Ubuntu cũ được giữ nguyên, không migrate âm thầm. Không dùng `docker compose down -v` nếu chưa muốn xóa dữ liệu PoC.
 
 Để xem trạng thái:
 

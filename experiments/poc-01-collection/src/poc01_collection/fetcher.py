@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
@@ -81,7 +81,18 @@ class HTTPFetcher:
         self.max_redirects = max_redirects if max_redirects is not None else policy.max_redirects
         self.rate_limiter = rate_limiter or AsyncRateLimiter()
         self._custom_transport = transport
+        self.source_allowed_hosts: frozenset[str] | None = None
         self.metrics = RequestMetrics()
+
+    def _validate_request_url(self, url: str) -> None:
+        try:
+            parsed = urlsplit(url)
+            host = (parsed.hostname or "").rstrip(".").lower()
+        except ValueError as exc:
+            raise URLPolicyError("invalid URL syntax") from exc
+        if self.source_allowed_hosts is not None and host not in self.source_allowed_hosts:
+            raise URLPolicyError("URL host is outside source allowlist")
+        self.policy.validate(url)
 
     async def _read_bounded(self, response: httpx.Response, limit: int) -> bytes:
         chunks: list[bytes] = []
@@ -147,7 +158,7 @@ class HTTPFetcher:
         request_count = 0
 
         try:
-            self.policy.validate(current_url)
+            self._validate_request_url(current_url)
         except URLPolicyError as exc:
             return FetchResult(
                 url=current_url,
@@ -210,9 +221,24 @@ class HTTPFetcher:
                                     failure=FailureClass.REDIRECT_REJECTED,
                                     error_detail="redirect response has no Location",
                                 )
-                            next_url = urljoin(current_url, location)
                             try:
-                                self.policy.validate(next_url)
+                                next_url = urljoin(current_url, location)
+                            except ValueError:
+                                return FetchResult(
+                                    url=current_url,
+                                    status_code=status_code,
+                                    content=b"",
+                                    content_type=content_type,
+                                    etag=response_etag,
+                                    last_modified=response_last_modified,
+                                    response_bytes=0,
+                                    request_count=request_count,
+                                    redirect_chain=tuple(redirect_chain + [redact_url(location)]),
+                                    failure=FailureClass.REDIRECT_REJECTED,
+                                    error_detail=f"{redact_url(location)}: invalid redirect location",
+                                )
+                            try:
+                                self._validate_request_url(next_url)
                             except URLPolicyError as exc:
                                 return FetchResult(
                                     url=current_url,

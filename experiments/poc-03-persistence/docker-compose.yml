@@ -12,8 +12,8 @@ services:
     volumes:
       # PostgreSQL 18+ images use a major-version-specific PGDATA directory.
       # Mount the parent directory so upgrades do not cross a mount boundary.
-      # Fresh Ubuntu x86-64 validation volume; do not reuse a Mac/recovery volume.
-      - noxh-poc03-pgdata-v19-ubuntu-x86-r2:/var/lib/postgresql
+      # Fresh Mac ARM64 validation volume; do not reuse Mac/recovery/Ubuntu volumes.
+      - noxh-poc03-pgdata-v19-arm64-final-r1:/var/lib/postgresql
     networks:
       - noxh-poc03-net
     healthcheck:
@@ -40,8 +40,8 @@ services:
       - noxh-poc03-net
 
 volumes:
-  noxh-poc03-pgdata-v19-ubuntu-x86-r2:
-    name: noxh-poc03-pgdata-v19-ubuntu-x86-r2
+  noxh-poc03-pgdata-v19-arm64-final-r1:
+    name: noxh-poc03-pgdata-v19-arm64-final-r1
 
 networks:
   noxh-poc03-net:

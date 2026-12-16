@@ -20,13 +20,14 @@ from poc01_collection.adapter import GenericHTMLSourceAdapter
 from poc01_collection.contracts import (
     CollectionMode,
     FailureClass,
+    FetchResult,
     ItemDisposition,
     ListingItem,
     SourceCapability,
     SourcePolicy,
 )
 from poc01_collection.fetcher import HTTPFetcher
-from poc01_collection.ledger import collection_checkpoint, collection_item_ledger
+from poc01_collection.ledger import collection_checkpoint, collection_item_ledger, set_checkpoint
 from poc01_collection.pipeline import CollectionPipeline
 from poc01_collection.parser import ParseFailure
 from poc01_collection.raw_store import LocalFilesystemRawEvidenceStore, RawStoreError
@@ -152,6 +153,101 @@ def test_unapproved_official_source_is_fail_closed_before_any_outbound_request(
         assert ledger["error_code"] == FailureClass.PERMISSION_LOST.value
 
 
+def test_malformed_locator_is_recorded_as_typed_item_failure(
+    engine, source_context, fixture_server, tmp_path
+):
+    base, state = fixture_server
+    source_id, entry_id, run_id = source_context
+    item = ListingItem(
+        stable_item_key="malformed-locator",
+        locator=f"{base}/detail/b",
+        detail_locator="http://[invalid",
+        native_id="HN-MALFORMED-LOCATOR",
+    )
+    with engine.begin() as conn:
+        result = asyncio.run(
+            CollectionPipeline(
+                conn,
+                source_id=source_id,
+                entry_point_id=entry_id,
+                collection_run_id=run_id,
+                adapter=make_adapter(base, URLSecurityPolicy(
+                    allowed_hosts=frozenset({"127.0.0.1"}),
+                    allow_local_test=True,
+                    allowed_ports=frozenset({int(base.rsplit(":", 1)[1])}),
+                )),
+                raw_store=LocalFilesystemRawEvidenceStore(tmp_path),
+                mode=CollectionMode.BACKFILL,
+            ).collect_item(item)
+        )
+        ledger = conn.execute(select(collection_item_ledger)).one()._mapping
+        assert result.failure == FailureClass.INVALID_URL
+        assert ledger["error_code"] == FailureClass.INVALID_URL.value
+        assert state.request_paths == []
+
+
+def test_source_policy_mismatch_is_recorded_without_outbound_request(
+    engine, source_context, fixture_server, tmp_path
+):
+    base, state = fixture_server
+    source_id, entry_id, run_id = source_context
+    item = ListingItem(
+        stable_item_key="source-policy-mismatch",
+        locator=f"{base}/detail/b",
+        detail_locator="http://outside.example/item",
+        native_id="HN-SOURCE-POLICY-MISMATCH",
+    )
+    with engine.begin() as conn:
+        result = asyncio.run(
+            CollectionPipeline(
+                conn,
+                source_id=source_id,
+                entry_point_id=entry_id,
+                collection_run_id=run_id,
+                adapter=make_adapter(base, URLSecurityPolicy(
+                    allowed_hosts=frozenset({"127.0.0.1"}),
+                    allow_local_test=True,
+                    allowed_ports=frozenset({int(base.rsplit(":", 1)[1])}),
+                )),
+                raw_store=LocalFilesystemRawEvidenceStore(tmp_path),
+                mode=CollectionMode.BACKFILL,
+            ).collect_item(item)
+        )
+        assert result.failure == FailureClass.SOURCE_POLICY_BLOCKED
+        assert state.request_paths == []
+
+
+def test_source_policy_is_applied_to_redirect_hops(
+    engine, source_context, fixture_server, tmp_path
+):
+    base, state = fixture_server
+    source_id, entry_id, run_id = source_context
+    item = ListingItem(
+        stable_item_key="external-redirect",
+        locator=f"{base}/redirect-external",
+        detail_locator=f"{base}/redirect-external",
+        native_id="HN-EXTERNAL-REDIRECT",
+    )
+    with engine.begin() as conn:
+        result = asyncio.run(
+            CollectionPipeline(
+                conn,
+                source_id=source_id,
+                entry_point_id=entry_id,
+                collection_run_id=run_id,
+                adapter=make_adapter(base, URLSecurityPolicy(
+                    allowed_hosts=frozenset({"127.0.0.1"}),
+                    allow_local_test=True,
+                    allowed_ports=frozenset({int(base.rsplit(":", 1)[1])}),
+                )),
+                raw_store=LocalFilesystemRawEvidenceStore(tmp_path),
+                mode=CollectionMode.BACKFILL,
+            ).collect_item(item)
+        )
+        assert result.failure == FailureClass.REDIRECT_REJECTED
+        assert state.request_paths == ["/redirect-external"]
+
+
 def test_scan_pdf_keeps_raw_evidence_and_failure_disposition(
     engine, source_context, fixture_server, tmp_path
 ):
@@ -240,6 +336,51 @@ def test_multiple_attachments_have_independent_identity_and_partial_coverage(
         checkpoint = conn.execute(select(collection_checkpoint)).one()._mapping
         assert checkpoint["coverage_state"] == "partial"
         assert checkpoint["unresolved_gap"] == "true"
+
+
+def test_attachment_host_is_checked_against_source_policy_before_fetch(
+    engine, source_context, fixture_server, tmp_path, monkeypatch
+):
+    base, state = fixture_server
+    source_id, entry_id, run_id = source_context
+    adapter = make_adapter(
+        base,
+        URLSecurityPolicy(
+            allowed_hosts=frozenset({"127.0.0.1"}),
+            allow_local_test=True,
+            allowed_ports={int(base.rsplit(":", 1)[1])},
+        ),
+    )
+    original_get = adapter.fetcher.get
+    attachment_calls: list[str] = []
+
+    async def tracking_get(url, *args, **kwargs):
+        if "outside.example" in url:
+            attachment_calls.append(url)
+        return await original_get(url, *args, **kwargs)
+
+    monkeypatch.setattr(adapter.fetcher, "get", tracking_get)
+    item = ListingItem(
+        stable_item_key="external-attachment",
+        locator=f"{base}/detail/external-attachment",
+        detail_locator=f"{base}/detail/external-attachment",
+        native_id="HN-EXTERNAL-ATTACHMENT",
+    )
+    with engine.begin() as conn:
+        result = asyncio.run(
+            CollectionPipeline(
+                conn,
+                source_id=source_id,
+                entry_point_id=entry_id,
+                collection_run_id=run_id,
+                adapter=adapter,
+                raw_store=LocalFilesystemRawEvidenceStore(tmp_path),
+                mode=CollectionMode.BACKFILL,
+            ).collect_item(item)
+        )
+        assert result.attachment_results[0].failure == FailureClass.SOURCE_POLICY_BLOCKED
+        assert attachment_calls == []
+        assert state.request_paths == ["/detail/external-attachment"]
 
 
 def test_listing_item_budget_records_unresolved_gap_and_partial_checkpoint(
@@ -360,6 +501,138 @@ def test_new_successful_run_does_not_clear_unprocessed_prior_gap(
         assert checkpoint["unresolved_gap"] == "true"
 
 
+def test_resolved_historical_gap_does_not_resurrect_in_later_run(
+    engine, source_context, fixture_server, tmp_path
+):
+    base, _ = fixture_server
+    source_id, entry_id, first_run_id = source_context
+    local_policy = URLSecurityPolicy(
+        allowed_hosts=frozenset({"127.0.0.1"}),
+        allow_local_test=True,
+        allowed_ports=frozenset({int(base.rsplit(":", 1)[1])}),
+    )
+    item_a_failed = ListingItem(
+        stable_item_key="historical-gap-a",
+        locator=f"{base}/status/500",
+        detail_locator=f"{base}/status/500",
+        native_id="HN-HISTORICAL-A",
+    )
+    item_a_success = ListingItem(
+        stable_item_key="historical-gap-a",
+        locator=f"{base}/detail/b",
+        detail_locator=f"{base}/detail/b",
+        native_id="HN-HISTORICAL-A",
+    )
+    item_b = ListingItem(
+        stable_item_key="historical-gap-b",
+        locator=f"{base}/detail/b",
+        detail_locator=f"{base}/detail/b",
+        native_id="HN-HISTORICAL-B",
+    )
+
+    with engine.begin() as conn:
+        run1 = CollectionPipeline(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            collection_run_id=first_run_id,
+            adapter=make_adapter(base, local_policy),
+            raw_store=LocalFilesystemRawEvidenceStore(tmp_path / "run1"),
+            mode=CollectionMode.BACKFILL,
+        )
+        assert asyncio.run(run1.collect_item(item_a_failed)).failure == FailureClass.SERVER_ERROR
+        set_checkpoint(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            mode="backfill",
+            cursor=item_a_failed.stable_item_key,
+            last_stable_item_key=item_a_failed.stable_item_key,
+            coverage_state="partial",
+            unresolved_gap=True,
+        )
+        checkpoint = conn.execute(select(collection_checkpoint)).one()._mapping
+        assert checkpoint["unresolved_gap"] == "true"
+
+        run2_id = create_collection_run(
+            conn, source_id=source_id, entry_point_id=entry_id, mode="backfill"
+        )
+        run2 = CollectionPipeline(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            collection_run_id=run2_id,
+            adapter=make_adapter(base, local_policy),
+            raw_store=LocalFilesystemRawEvidenceStore(tmp_path / "run2"),
+            mode=CollectionMode.BACKFILL,
+        )
+        assert asyncio.run(run2.collect_item(item_a_success)).disposition == ItemDisposition.OBSERVED
+        set_checkpoint(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            mode="backfill",
+            cursor=item_a_success.stable_item_key,
+            last_stable_item_key=item_a_success.stable_item_key,
+            coverage_state="covered",
+            unresolved_gap=False,
+        )
+        checkpoint = conn.execute(select(collection_checkpoint)).one()._mapping
+        assert checkpoint["unresolved_gap"] == "false"
+
+        run3_id = create_collection_run(
+            conn, source_id=source_id, entry_point_id=entry_id, mode="backfill"
+        )
+        run3 = CollectionPipeline(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            collection_run_id=run3_id,
+            adapter=make_adapter(base, local_policy),
+            raw_store=LocalFilesystemRawEvidenceStore(tmp_path / "run3"),
+            mode=CollectionMode.BACKFILL,
+        )
+        assert asyncio.run(run3.collect_item(item_b)).disposition == ItemDisposition.OBSERVED
+        set_checkpoint(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            mode="backfill",
+            cursor=item_b.stable_item_key,
+            last_stable_item_key=item_b.stable_item_key,
+            coverage_state="covered",
+            unresolved_gap=False,
+        )
+        checkpoint = conn.execute(select(collection_checkpoint)).one()._mapping
+        assert checkpoint["unresolved_gap"] == "false"
+
+        run4_id = create_collection_run(
+            conn, source_id=source_id, entry_point_id=entry_id, mode="backfill"
+        )
+        run4 = CollectionPipeline(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            collection_run_id=run4_id,
+            adapter=make_adapter(base, local_policy),
+            raw_store=LocalFilesystemRawEvidenceStore(tmp_path / "run4"),
+            mode=CollectionMode.BACKFILL,
+        )
+        assert asyncio.run(run4.collect_item(item_a_failed)).failure == FailureClass.SERVER_ERROR
+        set_checkpoint(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            mode="backfill",
+            cursor=item_a_failed.stable_item_key,
+            last_stable_item_key=item_a_failed.stable_item_key,
+            coverage_state="partial",
+            unresolved_gap=True,
+        )
+        checkpoint = conn.execute(select(collection_checkpoint)).one()._mapping
+        assert checkpoint["unresolved_gap"] == "true"
+
+
 def test_successful_replay_same_logical_execution_is_immutable_and_idempotent(
     engine, source_context, fixture_server, tmp_path
 ):
@@ -397,6 +670,341 @@ def test_successful_replay_same_logical_execution_is_immutable_and_idempotent(
             select(observation.c.observed_at).where(observation.c.id == first.observation_id)
         ).scalar_one()
         assert observed_at == pipeline.observed_at
+
+
+def test_distinct_items_with_same_html_bytes_have_distinct_observations(
+    engine, source_context, fixture_server, tmp_path
+):
+    base, _ = fixture_server
+    source_id, entry_id, run_id = source_context
+    items = (
+        ListingItem(
+            stable_item_key="same-bytes-item-a",
+            locator=f"{base}/detail/b",
+            detail_locator=f"{base}/detail/b",
+            native_id="HN-SAME-BYTES-A",
+        ),
+        ListingItem(
+            stable_item_key="same-bytes-item-b",
+            locator=f"{base}/detail/b",
+            detail_locator=f"{base}/detail/b",
+            native_id="HN-SAME-BYTES-B",
+        ),
+    )
+    with engine.begin() as conn:
+        pipeline = CollectionPipeline(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            collection_run_id=run_id,
+            adapter=make_adapter(base, URLSecurityPolicy(
+                allowed_hosts=frozenset({"127.0.0.1"}),
+                allow_local_test=True,
+                allowed_ports=frozenset({int(base.rsplit(":", 1)[1])}),
+            )),
+            raw_store=LocalFilesystemRawEvidenceStore(tmp_path),
+            mode=CollectionMode.BACKFILL,
+        )
+        results = [asyncio.run(pipeline.collect_item(item)) for item in items]
+        assert results[0].observation_id != results[1].observation_id
+        assert conn.scalar(select(func.count()).select_from(observation)) == 2
+        assert conn.scalar(select(func.count()).select_from(evidence_anchor)) == 2
+
+
+def test_distinct_pdf_items_with_same_bytes_have_distinct_observations(
+    engine, source_context, fixture_server, tmp_path
+):
+    base, _ = fixture_server
+    source_id, entry_id, run_id = source_context
+    items = (
+        ListingItem(
+            stable_item_key="same-pdf-item-a",
+            locator=f"{base}/detail/pdf-one",
+            detail_locator=f"{base}/detail/pdf-one",
+            native_id="HN-SAME-PDF-A",
+        ),
+        ListingItem(
+            stable_item_key="same-pdf-item-b",
+            locator=f"{base}/detail/pdf-two",
+            detail_locator=f"{base}/detail/pdf-two",
+            native_id="HN-SAME-PDF-B",
+        ),
+    )
+    with engine.begin() as conn:
+        pipeline = CollectionPipeline(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            collection_run_id=run_id,
+            adapter=make_adapter(base, URLSecurityPolicy(
+                allowed_hosts=frozenset({"127.0.0.1"}),
+                allow_local_test=True,
+                allowed_ports=frozenset({int(base.rsplit(":", 1)[1])}),
+            )),
+            raw_store=LocalFilesystemRawEvidenceStore(tmp_path),
+            mode=CollectionMode.BACKFILL,
+        )
+        results = [asyncio.run(pipeline.collect_item(item)) for item in items]
+        attachment_rows = conn.execute(
+            select(collection_item_ledger).where(
+                collection_item_ledger.c.item_kind == "attachment"
+            )
+        ).mappings().all()
+        assert results[0].attachment_results[0].observation_id != results[1].attachment_results[0].observation_id
+        assert len(attachment_rows) == 2
+        assert len({row["observation_id"] for row in attachment_rows}) == 2
+
+
+def test_distinct_listing_resources_with_same_bytes_have_distinct_observations(
+    engine, source_context, fixture_server, tmp_path
+):
+    base, _ = fixture_server
+    source_id, entry_id, run_id = source_context
+    payload = b"<html><body><p>same listing bytes</p></body></html>"
+    with engine.begin() as conn:
+        pipeline = CollectionPipeline(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            collection_run_id=run_id,
+            adapter=make_adapter(base, URLSecurityPolicy(
+                allowed_hosts=frozenset({"127.0.0.1"}),
+                allow_local_test=True,
+                allowed_ports=frozenset({int(base.rsplit(":", 1)[1])}),
+            )),
+            raw_store=LocalFilesystemRawEvidenceStore(tmp_path),
+            mode=CollectionMode.BACKFILL,
+        )
+        document = pipeline.parser.parse(
+            payload,
+            content_type="text/html; charset=utf-8",
+            base_url=f"{base}/listing",
+        )
+        response_a = FetchResult(
+            url=f"{base}/listing-a",
+            status_code=200,
+            content=payload,
+            content_type="text/html; charset=utf-8",
+            etag=None,
+            last_modified=None,
+            response_bytes=len(payload),
+        )
+        response_b = FetchResult(
+            url=f"{base}/listing-b",
+            status_code=200,
+            content=payload,
+            content_type="text/html; charset=utf-8",
+            etag=None,
+            last_modified=None,
+            response_bytes=len(payload),
+        )
+        pipeline._record_listing_evidence(f"{base}/listing-a", response_a, document=document)
+        pipeline._record_listing_evidence(f"{base}/listing-b", response_b, document=document)
+        rows = conn.execute(
+            select(observation).where(observation.c.locator.in_([f"{base}/listing-a", f"{base}/listing-b"]))
+        ).mappings().all()
+        assert len(rows) == 2
+        assert len({row["id"] for row in rows}) == 2
+
+
+def test_conditional_representation_is_restored_for_a_new_collection_run(
+    engine, source_context, fixture_server, tmp_path
+):
+    base, state = fixture_server
+    source_id, entry_id, first_run_id = source_context
+    item = ListingItem(
+        stable_item_key="cross-run-conditional",
+        locator=f"{base}/detail/etag",
+        detail_locator=f"{base}/detail/etag",
+        native_id="HN-CROSS-RUN-CONDITIONAL",
+    )
+    local_policy = URLSecurityPolicy(
+        allowed_hosts=frozenset({"127.0.0.1"}),
+        allow_local_test=True,
+        allowed_ports={int(base.rsplit(":", 1)[1])},
+    )
+    with engine.begin() as conn:
+        first_pipeline = CollectionPipeline(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            collection_run_id=first_run_id,
+            adapter=make_adapter(base, local_policy),
+            raw_store=LocalFilesystemRawEvidenceStore(tmp_path),
+            mode=CollectionMode.BACKFILL,
+        )
+        first = asyncio.run(first_pipeline.collect_item(item))
+
+        second_run_id = create_collection_run(
+            conn, source_id=source_id, entry_point_id=entry_id, mode="backfill"
+        )
+        second_pipeline = CollectionPipeline(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            collection_run_id=second_run_id,
+            adapter=make_adapter(base, local_policy),
+            raw_store=LocalFilesystemRawEvidenceStore(tmp_path),
+            mode=CollectionMode.BACKFILL,
+        )
+        second = asyncio.run(second_pipeline.collect_item(item))
+
+        assert first.disposition == ItemDisposition.OBSERVED
+        assert second.disposition == ItemDisposition.NOT_MODIFIED
+        assert second.observation_id == first.observation_id
+        assert state.conditional_requests == [None, '"v1"']
+
+
+def test_newer_failure_invalidates_old_validator_before_retry(
+    engine, source_context, fixture_server, tmp_path
+):
+    base, state = fixture_server
+    source_id, entry_id, first_run_id = source_context
+    item = ListingItem(
+        stable_item_key="conditional-failure-retry",
+        locator=f"{base}/detail/conditional-flaky",
+        detail_locator=f"{base}/detail/conditional-flaky",
+        native_id="HN-CONDITIONAL-FAILURE-RETRY",
+    )
+    local_policy = URLSecurityPolicy(
+        allowed_hosts=frozenset({"127.0.0.1"}),
+        allow_local_test=True,
+        allowed_ports=frozenset({int(base.rsplit(":", 1)[1])}),
+    )
+    with engine.begin() as conn:
+        first = CollectionPipeline(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            collection_run_id=first_run_id,
+            adapter=make_adapter(base, local_policy),
+            raw_store=LocalFilesystemRawEvidenceStore(tmp_path),
+            mode=CollectionMode.BACKFILL,
+        )
+        assert asyncio.run(first.collect_item(item)).disposition == ItemDisposition.OBSERVED
+
+        second_run_id = create_collection_run(
+            conn, source_id=source_id, entry_point_id=entry_id, mode="backfill"
+        )
+        second = CollectionPipeline(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            collection_run_id=second_run_id,
+            adapter=make_adapter(base, local_policy),
+            raw_store=LocalFilesystemRawEvidenceStore(tmp_path),
+            mode=CollectionMode.BACKFILL,
+        )
+        failed = asyncio.run(second.collect_item(item))
+        retried = asyncio.run(second.collect_item(item))
+        assert failed.failure == FailureClass.SERVER_ERROR
+        assert retried.disposition == ItemDisposition.OBSERVED
+        assert state.conditional_requests == [None, '"v1"', None]
+
+
+def test_same_locator_keeps_conditional_cache_separate_by_stable_item(
+    engine, source_context, fixture_server, tmp_path
+):
+    base, state = fixture_server
+    source_id, entry_id, first_run_id = source_context
+    items = (
+        ListingItem(
+            stable_item_key="same-locator-cache-a",
+            locator=f"{base}/detail/etag",
+            detail_locator=f"{base}/detail/etag",
+            native_id="HN-CACHE-A",
+        ),
+        ListingItem(
+            stable_item_key="same-locator-cache-b",
+            locator=f"{base}/detail/etag",
+            detail_locator=f"{base}/detail/etag",
+            native_id="HN-CACHE-B",
+        ),
+    )
+    local_policy = URLSecurityPolicy(
+        allowed_hosts=frozenset({"127.0.0.1"}),
+        allow_local_test=True,
+        allowed_ports=frozenset({int(base.rsplit(":", 1)[1])}),
+    )
+    with engine.begin() as conn:
+        first = CollectionPipeline(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            collection_run_id=first_run_id,
+            adapter=make_adapter(base, local_policy),
+            raw_store=LocalFilesystemRawEvidenceStore(tmp_path),
+            mode=CollectionMode.BACKFILL,
+        )
+        first_results = [asyncio.run(first.collect_item(item)) for item in items]
+        second_run_id = create_collection_run(
+            conn, source_id=source_id, entry_point_id=entry_id, mode="backfill"
+        )
+        second = CollectionPipeline(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            collection_run_id=second_run_id,
+            adapter=make_adapter(base, local_policy),
+            raw_store=LocalFilesystemRawEvidenceStore(tmp_path),
+            mode=CollectionMode.BACKFILL,
+        )
+        second_results = [asyncio.run(second.collect_item(item)) for item in items]
+        assert [result.disposition for result in second_results] == [
+            ItemDisposition.NOT_MODIFIED,
+            ItemDisposition.NOT_MODIFIED,
+        ]
+        assert first_results[0].observation_id != first_results[1].observation_id
+        assert second_results[0].observation_id == first_results[0].observation_id
+        assert second_results[1].observation_id == first_results[1].observation_id
+        assert state.conditional_requests == [None, None, '"v1"', '"v1"']
+
+
+def test_corrupt_attachment_evidence_blocks_conditional_shortcut(
+    engine, source_context, fixture_server, tmp_path
+):
+    base, state = fixture_server
+    source_id, entry_id, first_run_id = source_context
+    item = ListingItem(
+        stable_item_key="conditional-attachment-corrupt",
+        locator=f"{base}/detail/attachment-etag",
+        detail_locator=f"{base}/detail/attachment-etag",
+        native_id="HN-CONDITIONAL-ATTACHMENT-CORRUPT",
+    )
+    local_policy = URLSecurityPolicy(
+        allowed_hosts=frozenset({"127.0.0.1"}),
+        allow_local_test=True,
+        allowed_ports=frozenset({int(base.rsplit(":", 1)[1])}),
+    )
+    with engine.begin() as conn:
+        first = CollectionPipeline(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            collection_run_id=first_run_id,
+            adapter=make_adapter(base, local_policy),
+            raw_store=LocalFilesystemRawEvidenceStore(tmp_path),
+            mode=CollectionMode.BACKFILL,
+        )
+        first_result = asyncio.run(first.collect_item(item))
+        attachment_reference = first_result.raw_references[-1]
+        (tmp_path / attachment_reference.removeprefix("local://")).write_bytes(b"corrupt")
+
+        second_run_id = create_collection_run(
+            conn, source_id=source_id, entry_point_id=entry_id, mode="backfill"
+        )
+        second = CollectionPipeline(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            collection_run_id=second_run_id,
+            adapter=make_adapter(base, local_policy),
+            raw_store=LocalFilesystemRawEvidenceStore(tmp_path),
+            mode=CollectionMode.BACKFILL,
+        )
+        result = asyncio.run(second.collect_item(item))
+        assert result.unresolved_gap is True
+        assert state.conditional_requests == [None, None]
 
 
 def test_retry_after_fetch_failure_creates_failure_attempt_then_idempotent_success(
@@ -544,7 +1152,7 @@ def test_304_without_valid_previous_representation_triggers_unconditional_recove
             raw_store=LocalFilesystemRawEvidenceStore(tmp_path),
             mode=CollectionMode.BACKFILL,
         )
-        pipeline.validators[item.detail_locator] = ('"v1"', None)
+        pipeline.validators[item.stable_item_key] = ('"v1"', None)
         result = asyncio.run(pipeline.collect_item(item))
         assert result.disposition == ItemDisposition.OBSERVED
         assert result.unresolved_gap is False

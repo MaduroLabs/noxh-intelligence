@@ -59,11 +59,15 @@ Vertical fixture flow thực tế đã chứng minh: listing 3 links với 1 dup
 
 | Finding | Root cause | Remediation đã thực hiện | Regression coverage |
 |---|---|---|---|
+| Observation identity collision | Deterministic key không chứa `stable_item_key`, nên hai item khác nhau có thể đụng key khi raw hash giống nhau | Observation namespace v2 dùng canonical JSON serialization của source, run, stable item key và logical identity; retry cùng logical item vẫn giữ nguyên key | Same HTML bytes, same PDF bytes, same listing bytes, same-item replay |
 | Attachment identity/partial failure | PDF được persist bằng parent `ListingItem`; attachment failure không vào ledger/checkpoint đúng cách | Mỗi attachment có stable key/hash và Source Item/Observation riêng; ledger giữ parent key/parent observation; parent success tách khỏi attachment coverage; failure, scan, item/request budget đều là unresolved; checkpoint không covered khi còn gap và giữ gap cũ chưa xử lý | Multi-PDF success/failure, scan raw retention, item/request budget, prior-gap preservation |
 | End-to-end idempotency | Observation key bị truncate và `observed_at` lấy theo invocation; anchor service insert mù | Namespace + SHA-256 trên full logical identity, timestamp cố định theo collection run; fetch/processing phase tách biệt; POC-03 EvidenceAnchor retry trả lại ID cũ và reject payload khác | Same-run replay, fetch-failure retry, no duplicate Observation/ContentVersion/NormalizedData/EvidenceAnchor |
-| Source policy enforcement | Policy metadata tồn tại nhưng adapter không gate operation trước network | Fail-closed `authorize()` theo mode/capability/permission/terms/live opt-in; source host allowlist kiểm tra trong adapter; synthetic/local chỉ nhận transport local; request/attachment budgets | Official unapproved source tạo zero outbound request; request-budget collection test |
+| Source policy enforcement | Policy metadata tồn tại nhưng adapter không gate operation trước network | Fail-closed `authorize()` theo mode/capability/permission/terms/live opt-in; source host allowlist kiểm tra trong adapter và ngay trước attachment fetch; synthetic/local chỉ nhận transport local; request/attachment budgets | Official unapproved source tạo zero outbound request; attachment host gate; request-budget collection test |
 | HTTP security/resource limits | HTTP error dùng unbounded `aread()`, thiếu total deadline và typed boundary errors; IP policy bỏ qua shared/mapped variants | Bounded streaming cho mọi status và decompressed bytes, total deadline, typed invalid URL/DNS/protocol/redirect/budget errors; reject non-global/shared/IPv4-mapped addresses; giữ URL Host/SNI khi pinned socket | Oversized 4xx/5xx, slow stream, invalid redirect, DNS rebinding, forbidden IP variants, protocol/budget failures |
-| Conditional GET/304 | Validator được publish trước khi parse/storage/attachment hoàn tất; 304 không kiểm tra representation | Validator chỉ publish sau processing/attachment complete; 304 thiếu representation là unresolved; parser/storage/attachment failure buộc retry 200; attachment gap ngăn 304 shortcut | 200→parser failure, 200→storage failure, missing 304 representation, unresolved attachment |
+| Conditional GET/304 | Validator được publish trước khi parse/storage/attachment hoàn tất; 304 không kiểm tra representation; validator chỉ sống trong pipeline memory | Validator chỉ publish sau processing/attachment complete; ledger + raw store được kiểm tra để restore representation ở run mới; 304 thiếu representation là unresolved; parser/storage/attachment failure buộc retry 200; attachment gap ngăn 304 shortcut | 200→parser failure, 200→storage failure, missing 304 representation, unresolved attachment, cross-run 304 |
+| Historical gap resurrection | Checkpoint quét mọi unresolved row lịch sử và dùng set resolved của run hiện tại, nên gap đã giải quyết có thể quay lại | Chọn latest ledger disposition theo source, entry point, mode và stable item key; giữ nguyên các row lịch sử để audit | A fail→A success→B success; A failure mới xuất hiện lại |
+| PDF scan detection | `normalized_text` của PDF nhiều trang trắng chứa newline separator nên `bool(normalized_text)` là sai | Scan dựa trên `any(extractable_page_text)`, separator không được coi là text | Multi-page blank/image-only; mixed blank/text pages; page offsets |
+| Adapter typed failure | `urlsplit()` có thể raise trực tiếp; `collect_item()` chưa bắt `AdapterFailure` từ `fetch_detail()`; redirect chỉ kiểm tra fetcher policy | Malformed/blocked locator được chuyển thành typed item failure và ghi ledger; source allowlist được gắn vào fetcher và kiểm tra trước mỗi redirect hop | Malformed locator, source mismatch, external redirect hop |
 | Raw storage integrity | Concurrent quota/write race và retry không verify blob thực tế; metadata content type bị hard-code | Single-writer file lock cho PoC, hash/size/content-type verification, typed corrupt/missing/purged/orphan state, no silent restore; POC-03 raw metadata nhận content type thực tế | Concurrent identical/incompatible write, corrupt retry, missing/purged, listing evidence traceability |
 | Parser/provenance | PDF offset không tính separator; max pages kiểm tra sau extraction; parser/resource failures không typed đầy đủ | Offset khớp substring page text với separator; page/output budget trước/giữa extraction; spawn EOF/crash/resource limit typed; HTML parsed document reused for attachment discovery; parser/normalizer signature tách biệt | Page substring/hash, max pages/output budget, malformed/scan/child boundary tests |
 
@@ -137,6 +141,12 @@ POC-03 regression/migration suite cuối: `19 passed` trên PostgreSQL thật, f
 
 Ubuntu x86-64 recovery baseline: POC-01 `23 passed in 24.34s`; final remediation: `45 passed`; POC-03 `19 passed`. Mỗi PoC dùng volume fresh riêng và image rebuilt từ source hiện tại.
 
+### 7A. Current Mac ARM64 handoff validation
+
+Ngày 2026-12-17, Docker Desktop trên MacBook Air ARM64 dùng workflow build thông thường với `python:3.12-slim-bookworm` và `postgres:19` native ARM64. POC-01 chạy `49 passed` trên volume fresh `noxh-poc01-pgdata-v19-arm64-remediation-r1`; POC-03 chạy độc lập `19 passed` trên volume fresh `noxh-poc03-pgdata-v19-arm64-remediation-r1`. Không dùng wheelhouse x86-64, không migrate các volume cũ và không live collect.
+
+Một lần thử chạy POC-03 migration suite trong database POC-01 bị PostgreSQL từ chối khi downgrade vì bảng ledger POC-01 còn FK tới `observation`. Đây là xác nhận isolation boundary giữa hai PoC; validation chính thức dùng database/volume riêng cho từng PoC, không dùng `CASCADE` để che dependency.
+
 Các failure trong vòng sửa được ghi nhận:
 
 1. HTTPX 0.28 không nhận `network_backend`: thay transport bằng locked httpcore pool và pinned DNS backend.
@@ -145,6 +155,12 @@ Các failure trong vòng sửa được ghi nhận:
 4. Retry pipeline ban đầu tạo duplicate EvidenceAnchor: POC-03 service nay kiểm tra semantic location + immutable payload và trả lại anchor ID cũ.
 
 Không làm yếu assertion/constraint để pass.
+
+### 7B. Final targeted remediation — Mac ARM64
+
+Sau independent targeted review, final remediation được build và chạy lại trên cùng Docker Desktop native ARM64. POC-01 đạt **61 passed** trên fresh volume `noxh-poc01-pgdata-v19-arm64-final-r1`; POC-03 đạt **19 passed** độc lập trên fresh volume `noxh-poc03-pgdata-v19-arm64-final-r1`. Final POC-03 suite bao gồm migration upgrade/downgrade/upgrade. Lockfiles và dependency versions không thay đổi; `git diff --check` PASS.
+
+Regression coverage mới gồm: observation collision giữa HTML/PDF/listing bytes giống nhau; same-locator cache theo stable item; newer failure không resurrect validator; corrupt attachment chặn HTTP 304 shortcut; historical gap A→success→B→new failure; multi-page blank/mixed-text PDF scan; malformed locator, source mismatch và external redirect hop typed failure. Kết quả này chỉ xác minh Mac ARM64; không tuyên bố final targeted remediation đã chạy trên Ubuntu x86-64.
 
 ## 8. Resource observations
 

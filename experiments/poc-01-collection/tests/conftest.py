@@ -36,6 +36,7 @@ class FixtureState:
         self.etag_body = "ETag body Dự án".encode("utf-8")
         self.conditional_requests: list[str | None] = []
         self.flaky_calls = 0
+        self.conditional_flaky_calls = 0
 
 
 class FixtureHandler(BaseHTTPRequestHandler):
@@ -77,12 +78,23 @@ class FixtureHandler(BaseHTTPRequestHandler):
             self._send(200, (FIXTURES / "detail-b.html").read_bytes())
         elif path == "/detail/scan":
             self._send(200, (FIXTURES / "detail-scan.html").read_bytes())
+        elif path == "/detail/pdf-one" or path == "/detail/pdf-two":
+            self._send(
+                200,
+                b'<html><body><a href="/documents/a.pdf">same PDF bytes</a></body></html>',
+            )
         elif path == "/detail/multi":
             self._send(
                 200,
                 b'<html><body><h1>Multi attachment</h1>'
                 b'<a href="/documents/a.pdf">success</a>'
                 b'<a href="/missing.pdf">failure</a></body></html>',
+            )
+        elif path == "/detail/external-attachment":
+            self._send(
+                200,
+                b'<html><body><h1>External attachment</h1>'
+                b'<a href="http://outside.example/doc.pdf">outside</a></body></html>',
             )
         elif path == "/detail/etag":
             with self.state.lock:
@@ -91,6 +103,30 @@ class FixtureHandler(BaseHTTPRequestHandler):
                 self._send(304, b"", ETag='"v1"')
             else:
                 self._send(200, b"<html><body><p>Conditional detail</p></body></html>", ETag='"v1"')
+        elif path == "/detail/conditional-flaky":
+            with self.state.lock:
+                self.state.conditional_flaky_calls += 1
+                call = self.state.conditional_flaky_calls
+                self.state.conditional_requests.append(self.headers.get("If-None-Match"))
+            if call == 2:
+                self._send(500, b"temporary failure", "text/plain")
+            else:
+                self._send(
+                    200,
+                    b"<html><body><p>Conditional flaky detail</p></body></html>",
+                    ETag='"v1"',
+                )
+        elif path == "/detail/attachment-etag":
+            with self.state.lock:
+                self.state.conditional_requests.append(self.headers.get("If-None-Match"))
+            if self.headers.get("If-None-Match") == '"v1"':
+                self._send(304, b"", ETag='"v1"')
+            else:
+                self._send(
+                    200,
+                    b'<html><body><a href="/documents/a.pdf">attachment</a></body></html>',
+                    ETag='"v1"',
+                )
         elif path == "/detail/multi-etag":
             with self.state.lock:
                 self.state.conditional_requests.append(self.headers.get("If-None-Match"))
@@ -129,6 +165,10 @@ class FixtureHandler(BaseHTTPRequestHandler):
             self._send(200, b"x" * 20_000, "application/octet-stream")
         elif path == "/redirect-invalid":
             self._send(302, b"", Location="http://localhost:1/private")
+        elif path == "/redirect-external":
+            self._send(302, b"", Location="http://outside.example/private")
+        elif path == "/redirect-malformed":
+            self._send(302, b"", Location="http://[invalid")
         elif path == "/etag":
             if self.headers.get("If-None-Match") == '"v1"':
                 self._send(304, b"", ETag='"v1"')
