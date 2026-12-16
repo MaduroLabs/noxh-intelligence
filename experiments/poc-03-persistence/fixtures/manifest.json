@@ -20,6 +20,7 @@
     {"id": "POC03-14", "test": "test_migration_upgrade_downgrade_upgrade", "expected": "Alembic upgrade/downgrade/upgrade recreates required schema"}
   ],
   "remediation_regressions": [
+    "test_evidence_anchor_uses_normalized_link_when_observed_and_derived_coexist",
     "test_raw_unavailable_missing_and_concurrent_purge_are_idempotent",
     "tests/test_safety.py::test_destructive_operations_require_explicit_opt_in",
     "tests/test_safety.py::test_database_name_guard_does_not_rely_on_hostname",

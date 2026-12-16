@@ -122,6 +122,7 @@ def create_raw_evidence(
     source_id: UUID,
     payload: bytes,
     storage_key: str,
+    content_type: str | None = None,
     availability_state: str = "available",
 ) -> UUID:
     raw_id = uuid4()
@@ -132,7 +133,7 @@ def create_raw_evidence(
             source_id=source_id,
             storage_key=storage_key,
             raw_hash=digest(payload),
-            content_type="text/plain",
+            content_type=content_type or "text/plain",
             size_bytes=len(payload),
             availability_state=availability_state,
             purged_at=purged_at,
@@ -295,7 +296,14 @@ def link_observation_content(
     observation_id: UUID,
     content_version_id: UUID,
     link_kind: str = "observed",
+    link_reason: str | None = None,
 ) -> UUID:
+    if link_kind not in {"observed", "derived", "relinked"}:
+        raise ValueError(f"unsupported observation content link kind: {link_kind}")
+    if link_kind != "observed" and (
+        not link_reason or not link_reason.strip()
+    ):
+        raise ValueError("derived and relinked content associations require link_reason")
     obs = conn.execute(
         select(observation.c.source_id, observation.c.source_item_id).where(
             observation.c.id == observation_id
@@ -325,6 +333,7 @@ def link_observation_content(
             source_item_id=obs.source_item_id,
             link_kind=link_kind,
             linked_at=now_utc(),
+            link_reason=link_reason.strip() if link_reason else None,
         )
         .on_conflict_do_nothing(
             index_elements=["observation_id", "content_version_id", "link_kind"]
@@ -347,8 +356,30 @@ def create_normalized_data(
     normalized_text: str,
     normalizer_version: str,
     content_version_id: UUID | None = None,
+    observation_content_link_id: UUID | None = None,
+    correction_reason: str | None = None,
 ) -> UUID:
     expected_hash = digest(normalized_text)
+    requested_link_id = observation_content_link_id
+    if requested_link_id is not None:
+        requested_link = conn.execute(
+            select(
+                observation_content_link.c.observation_id,
+                observation_content_link.c.content_version_id,
+            ).where(observation_content_link.c.id == requested_link_id)
+        ).first()
+        if requested_link is None:
+            raise ValueError("content link does not exist")
+        if requested_link.observation_id != observation_id:
+            raise ValueError("content link is outside observation provenance chain")
+        if (
+            content_version_id is not None
+            and requested_link.content_version_id != content_version_id
+        ):
+            raise ValueError("content link is outside content provenance chain")
+        if content_version_id is None:
+            content_version_id = requested_link.content_version_id
+
     existing = conn.execute(
         select(normalized_data).where(
             normalized_data.c.observation_id == observation_id,
@@ -361,19 +392,50 @@ def create_normalized_data(
             existing["normalized_hash"] != expected_hash
             or existing["normalized_text"] != normalized_text
             or existing["content_version_id"] != content_version_id
+            or (
+                requested_link_id is not None
+                and existing["observation_content_link_id"] != requested_link_id
+            )
         ):
             raise ValueError("normalizer version reused with different normalized payload")
         return existing["id"]
 
     with conn.begin_nested():
-        link_id = None
+        link_id = requested_link_id
         if content_version_id is not None:
-            link_id = link_observation_content(
-                conn,
-                observation_id=observation_id,
-                content_version_id=content_version_id,
-                link_kind="derived",
-            )
+            if link_id is None:
+                matching_links = conn.execute(
+                    select(observation_content_link.c.id, observation_content_link.c.link_kind)
+                    .where(
+                        observation_content_link.c.observation_id == observation_id,
+                        observation_content_link.c.content_version_id == content_version_id,
+                    )
+                    .order_by(observation_content_link.c.linked_at, observation_content_link.c.id)
+                ).all()
+                if len(matching_links) == 1:
+                    link_id = matching_links[0].id
+                elif len(matching_links) > 1:
+                    observed_links = [
+                        link for link in matching_links if link.link_kind == "observed"
+                    ]
+                    if len(observed_links) == 1:
+                        link_id = observed_links[0].id
+                    else:
+                        raise ValueError(
+                            "explicit observation_content_link_id is required for ambiguous content associations"
+                        )
+                else:
+                    if not correction_reason or not correction_reason.strip():
+                        raise ValueError(
+                            "derived content association requires correction_reason"
+                        )
+                    link_id = link_observation_content(
+                        conn,
+                        observation_id=observation_id,
+                        content_version_id=content_version_id,
+                        link_kind="derived",
+                        link_reason=correction_reason,
+                    )
         normalized_id = uuid4()
         stmt = (
             pg_insert(normalized_data)
@@ -400,6 +462,7 @@ def create_normalized_data(
             existing["normalized_hash"] != expected_hash
             or existing["normalized_text"] != normalized_text
             or existing["content_version_id"] != content_version_id
+            or existing["observation_content_link_id"] != link_id
         ):
             raise ValueError("normalizer version reused with different normalized payload")
         return existing["id"]
@@ -415,6 +478,10 @@ def create_evidence_anchor(
     observation_content_link_id: UUID | None = None,
     locator: str,
     evidence_kind: str = "text",
+    page_number: int | None = None,
+    char_start: int | None = None,
+    char_end: int | None = None,
+    quote_hash: str | None = None,
 ) -> UUID:
     if not any((raw_evidence_id, content_version_id, normalized_data_id)):
         raise ValueError("Evidence anchor requires at least one artifact")
@@ -435,28 +502,25 @@ def create_evidence_anchor(
             raise ValueError("raw evidence is outside observation provenance chain")
         if obs.raw_evidence_id != raw_evidence_id:
             raise ValueError("raw evidence is outside observation provenance chain")
-    if content_version_id is not None:
-        version = conn.execute(
-            select(content_version.c.source_item_id).where(
-                content_version.c.id == content_version_id
-            )
-        ).one()
-        if obs.source_item_id is None or version.source_item_id != obs.source_item_id:
-            raise ValueError("content version is outside observation provenance chain")
-        linked = conn.execute(
-            select(observation_content_link.c.id)
-            .where(
-                observation_content_link.c.observation_id == observation_id,
-                observation_content_link.c.content_version_id == content_version_id,
-            )
-            .order_by(observation_content_link.c.linked_at, observation_content_link.c.id)
-            .limit(1)
+    selected_link = None
+    if observation_content_link_id is not None:
+        selected_link = conn.execute(
+            select(
+                observation_content_link.c.id,
+                observation_content_link.c.observation_id,
+                observation_content_link.c.content_version_id,
+            ).where(observation_content_link.c.id == observation_content_link_id)
         ).first()
-        if linked is None:
-            raise ValueError("content version must be linked before it can be evidence")
-        if observation_content_link_id is not None and linked.id != observation_content_link_id:
+        if selected_link is None or selected_link.observation_id != observation_id:
             raise ValueError("content link is outside observation provenance chain")
-        observation_content_link_id = linked.id
+        if (
+            content_version_id is not None
+            and selected_link.content_version_id != content_version_id
+        ):
+            raise ValueError("content link is outside content provenance chain")
+        if content_version_id is None:
+            content_version_id = selected_link.content_version_id
+
     if normalized_data_id is not None:
         normalized = conn.execute(
             select(
@@ -476,12 +540,72 @@ def create_evidence_anchor(
             raise ValueError("normalized data is outside content provenance chain")
         if normalized.observation_content_link_id is None:
             raise ValueError("normalized data has no content provenance link")
+        if normalized.content_version_id is None:
+            raise ValueError("normalized data has no content provenance version")
         if (
             observation_content_link_id is not None
             and normalized.observation_content_link_id != observation_content_link_id
         ):
             raise ValueError("normalized data is outside content link provenance chain")
+        if content_version_id is None:
+            content_version_id = normalized.content_version_id
         observation_content_link_id = normalized.observation_content_link_id
+
+    if content_version_id is not None and observation_content_link_id is None:
+        version = conn.execute(
+            select(content_version.c.source_item_id).where(
+                content_version.c.id == content_version_id
+            )
+        ).one()
+        if obs.source_item_id is None or version.source_item_id != obs.source_item_id:
+            raise ValueError("content version is outside observation provenance chain")
+        matching_links = conn.execute(
+            select(observation_content_link.c.id).where(
+                observation_content_link.c.observation_id == observation_id,
+                observation_content_link.c.content_version_id == content_version_id,
+            )
+        ).all()
+        if not matching_links:
+            raise ValueError("content version must be linked before it can be evidence")
+        if len(matching_links) > 1:
+            raise ValueError(
+                "explicit observation_content_link_id is required for ambiguous content associations"
+            )
+        observation_content_link_id = matching_links[0].id
+
+    if selected_link is not None and normalized_data_id is not None:
+        if observation_content_link_id != selected_link.id:
+            raise ValueError("content link is outside normalized provenance chain")
+
+    # Evidence anchors are immutable facts of one observation.  A processing
+    # retry must return the existing anchor rather than append a second row;
+    # a changed payload at the same semantic location is a contract violation.
+    def nullable_equal(column, value):
+        return column.is_(None) if value is None else column == value
+
+    semantic_match = conn.execute(
+        select(evidence_anchor).where(
+            evidence_anchor.c.observation_id == observation_id,
+            evidence_anchor.c.evidence_kind == evidence_kind,
+            evidence_anchor.c.locator == locator,
+            nullable_equal(evidence_anchor.c.page_number, page_number),
+            nullable_equal(evidence_anchor.c.char_start, char_start),
+            nullable_equal(evidence_anchor.c.char_end, char_end),
+        )
+    ).first()
+    if semantic_match is not None:
+        existing = semantic_match._mapping
+        immutable_fields = {
+            "raw_evidence_id": raw_evidence_id,
+            "content_version_id": content_version_id,
+            "observation_content_link_id": observation_content_link_id,
+            "normalized_data_id": normalized_data_id,
+            "quote_hash": quote_hash,
+        }
+        if any(existing[field] != value for field, value in immutable_fields.items()):
+            raise ValueError("evidence anchor reused with different immutable payload")
+        return existing["id"]
+
     anchor_id = uuid4()
     conn.execute(
         insert(evidence_anchor).values(
@@ -493,6 +617,10 @@ def create_evidence_anchor(
             normalized_data_id=normalized_data_id,
             evidence_kind=evidence_kind,
             locator=locator,
+            page_number=page_number,
+            char_start=char_start,
+            char_end=char_end,
+            quote_hash=quote_hash,
         )
     )
     return anchor_id

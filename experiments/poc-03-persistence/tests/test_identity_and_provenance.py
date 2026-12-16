@@ -194,6 +194,12 @@ def test_raw_hash_difference_and_normalized_equivalence_are_separate_layers(engi
                 source_item_id=item_id,
                 source_content_hash=digest(source_signature),
             )
+            link_observation_content(
+                conn,
+                observation_id=obs_id,
+                content_version_id=cv_id,
+                link_kind="observed",
+            )
             create_normalized_data(
                 conn,
                 observation_id=obs_id,
@@ -228,6 +234,9 @@ def test_parser_or_normalizer_change_does_not_change_content_version_identity(en
         version_id = get_or_create_content_version(
             conn, source_item_id=item_id, source_content_hash=digest("source-A")
         )
+        link_observation_content(
+            conn, observation_id=obs_id, content_version_id=version_id, link_kind="observed"
+        )
         first_normalized_id = create_normalized_data(
             conn,
             observation_id=obs_id,
@@ -250,6 +259,23 @@ def test_parser_or_normalizer_change_does_not_change_content_version_identity(en
                 normalizer_version="parser-1-normalizer-1",
                 normalized_text="incompatible representation",
             )
+        other_version_id = get_or_create_content_version(
+            conn, source_item_id=item_id, source_content_hash=digest("source-B")
+        )
+        with pytest.raises(ValueError, match="different normalized payload"):
+            create_normalized_data(
+                conn,
+                observation_id=obs_id,
+                content_version_id=other_version_id,
+                normalizer_version="parser-1-normalizer-1",
+                normalized_text="representation from another content version",
+            )
+        assert conn.scalar(
+            select(func.count()).select_from(observation_content_link).where(
+                observation_content_link.c.content_version_id == other_version_id
+            )
+        ) == 0
+        assert conn.scalar(select(func.count()).select_from(content_version)) == 2
         create_normalized_data(
             conn,
             observation_id=obs_id,
@@ -257,7 +283,7 @@ def test_parser_or_normalizer_change_does_not_change_content_version_identity(en
             normalizer_version="parser-2-normalizer-2",
             normalized_text="second representation",
         )
-        assert conn.scalar(select(func.count()).select_from(content_version)) == 1
+        assert conn.scalar(select(func.count()).select_from(content_version)) == 2
         assert conn.scalar(select(func.count()).select_from(normalized_data)) == 2
 
 
@@ -312,7 +338,11 @@ def test_delayed_source_item_and_content_link_are_audited_without_rewriting_obse
             conn, observation_id=obs_id, source_item_id=item_id, reason="parser resolved ID"
         )
         link_observation_content(
-            conn, observation_id=obs_id, content_version_id=version_id, link_kind="relinked"
+            conn,
+            observation_id=obs_id,
+            content_version_id=version_id,
+            link_kind="relinked",
+            link_reason="delayed identity resolution",
         )
         assert get_or_create_observation(conn, original_input) == obs_id
         after = conn.execute(
@@ -458,6 +488,19 @@ def test_evidence_anchor_rejects_cross_source_provenance(engine):
                         content_version_id=cv_b,
                         source_item_id=item_a,
                         link_kind="derived",
+                        link_reason="cross-source negative",
+                        linked_at=now_utc(),
+                    )
+                )
+        with pytest.raises(IntegrityError):
+            with conn.begin_nested():
+                conn.execute(
+                    insert(observation_content_link).values(
+                        id=uuid4(),
+                        observation_id=obs_a,
+                        content_version_id=cv_a,
+                        source_item_id=item_a,
+                        link_kind="derived",
                         linked_at=now_utc(),
                     )
                 )
@@ -508,10 +551,14 @@ def test_evidence_anchor_rejects_cross_source_provenance(engine):
                         locator="content:a-unlinked",
                     )
                 )
+        link_other = link_observation_content(
+            conn, observation_id=obs_other, content_version_id=cv_a, link_kind="observed"
+        )
         normalized_other = create_normalized_data(
             conn,
             observation_id=obs_other,
             content_version_id=cv_a,
+            observation_content_link_id=link_other,
             normalizer_version="other-normalizer",
             normalized_text="other observation",
         )
@@ -539,6 +586,72 @@ def test_evidence_anchor_rejects_cross_source_provenance(engine):
         )
         assert anchor_id is not None
         assert run_b != run_a
+
+
+def test_evidence_anchor_uses_normalized_link_when_observed_and_derived_coexist(engine):
+    with engine.begin() as conn:
+        source_id, entry_id, run_id = context(conn)
+        item_id = get_or_create_source_item(
+            conn, source_id=source_id, native_id="anchor-item", canonical_url=None
+        )
+        raw_id = create_raw_evidence(
+            conn, source_id=source_id, payload=b"raw anchor", storage_key="anchor-raw"
+        )
+        obs_id = get_or_create_observation(
+            conn,
+            observation_input(
+                source_id,
+                entry_id,
+                run_id,
+                "anchor-all-artifacts",
+                item_id=item_id,
+                raw_id=raw_id,
+            ),
+        )
+        content_id = get_or_create_content_version(
+            conn, source_item_id=item_id, source_content_hash=digest("anchor-content")
+        )
+        observed_link_id = link_observation_content(
+            conn, observation_id=obs_id, content_version_id=content_id, link_kind="observed"
+        )
+        derived_link_id = link_observation_content(
+            conn,
+            observation_id=obs_id,
+            content_version_id=content_id,
+            link_kind="derived",
+            link_reason="explicit parser correction",
+        )
+        normalized_id = create_normalized_data(
+            conn,
+            observation_id=obs_id,
+            content_version_id=content_id,
+            observation_content_link_id=derived_link_id,
+            normalizer_version="anchor-normalizer-1",
+            normalized_text="normalized anchor",
+        )
+        with pytest.raises(ValueError, match="ambiguous"):
+            create_evidence_anchor(
+                conn,
+                observation_id=obs_id,
+                content_version_id=content_id,
+                locator="content:ambiguous",
+            )
+        anchor_id = create_evidence_anchor(
+            conn,
+            observation_id=obs_id,
+            raw_evidence_id=raw_id,
+            content_version_id=content_id,
+            normalized_data_id=normalized_id,
+            locator="page:1",
+        )
+        anchor = conn.execute(
+            select(evidence_anchor).where(evidence_anchor.c.id == anchor_id)
+        ).one()._mapping
+        assert anchor["raw_evidence_id"] == raw_id
+        assert anchor["content_version_id"] == content_id
+        assert anchor["normalized_data_id"] == normalized_id
+        assert anchor["observation_content_link_id"] == derived_link_id
+        assert anchor["observation_content_link_id"] != observed_link_id
 
 
 def test_purged_raw_remains_explicitly_unavailable_without_fake_provenance(engine):

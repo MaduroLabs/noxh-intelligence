@@ -1,0 +1,48 @@
+name: noxh-poc01
+
+services:
+  postgres:
+    image: postgres:19
+    environment:
+      POSTGRES_DB: noxh_poc03
+      POSTGRES_USER: poc03
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "127.0.0.1:55433:5432"
+    volumes:
+      # Fresh Ubuntu x86-64 validation volume; do not reuse a Mac/recovery volume.
+      # Fresh volume after POC-01 ledger schema remediation; do not reuse r1.
+      - noxh-poc01-pgdata-v19-ubuntu-x86-r2:/var/lib/postgresql
+    networks:
+      - noxh-poc01-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U poc03 -d noxh_poc03"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  test:
+    build:
+      context: ../..
+      dockerfile: experiments/poc-01-collection/Dockerfile
+    working_dir: /workspace/experiments/poc-01-collection
+    environment:
+      DATABASE_URL: postgresql+psycopg://poc03@postgres:5432/noxh_poc03
+      POC03_TEST_DATABASE_URL: postgresql+psycopg://poc03@postgres:5432/noxh_poc03
+      POC03_TEST_DB_NAME: noxh_poc03
+      POC03_ALLOW_DESTRUCTIVE_TEST_DB: "1"
+      POC01_ALLOW_LIVE_SMOKE: "0"
+      POC01_RAW_ROOT: /tmp/noxh-poc01-raw
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - noxh-poc01-net
+
+volumes:
+  noxh-poc01-pgdata-v19-ubuntu-x86-r2:
+    name: noxh-poc01-pgdata-v19-ubuntu-x86-r2
+
+networks:
+  noxh-poc01-net:
+    name: noxh-poc01-net

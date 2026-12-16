@@ -284,6 +284,10 @@ observation_content_link = Table(
         unique=True,
         postgresql_where=text("link_kind = 'observed'"),
     ),
+    CheckConstraint(
+        "link_kind = 'observed' OR (link_reason IS NOT NULL AND length(btrim(link_reason)) > 0)",
+        name="non_observed_requires_reason",
+    ),
     CheckConstraint("link_kind IN ('observed', 'derived', 'relinked')", name="link_kind"),
 )
 
@@ -423,6 +427,10 @@ evidence_anchor = Table(
     CheckConstraint(
         "normalized_data_id IS NULL OR observation_content_link_id IS NOT NULL",
         name="anchor_normalized_requires_link",
+    ),
+    CheckConstraint(
+        "normalized_data_id IS NULL OR content_version_id IS NOT NULL",
+        name="anchor_normalized_requires_content",
     ),
     ForeignKeyConstraint(
         ["observation_id", "raw_evidence_id"],

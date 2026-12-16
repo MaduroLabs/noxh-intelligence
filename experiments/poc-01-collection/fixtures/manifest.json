@@ -1,0 +1,140 @@
+{
+  "fixture_set": "poc01-synthetic-recovery-v1",
+  "license_note": "Synthetic content authored for this repository; no PII and no external raw bytes stored.",
+  "source_refs": [
+    "GOV-HN-01: https://hanoi.gov.vn/",
+    "GOV-HN-03: https://datafiles.hanoi.gov.vn/"
+  ],
+  "fixtures": [
+    {
+      "fixture_id": "listing-html-vi",
+      "path": "listing.html",
+      "kind": "html",
+      "sha256": "bb5f75d9752f8e3ce5a0d40cf333516b5cf77a3ba2ffb3014b78b514a1c9183f",
+      "expected": [
+        "unicode_vi",
+        "duplicate_pagination",
+        "native_id"
+      ],
+      "original_mac_sha256": "6e97849861608a6c9d9c4f914305aae720942a0b07cf52699bf6bf803c6d1964",
+      "reconstructed": true
+    },
+    {
+      "fixture_id": "detail-html-injection",
+      "path": "detail-a.html",
+      "kind": "html",
+      "sha256": "82b23c2d363b54717f706cbe54728f9af6b336b57f0e056174ba4b622ea99644",
+      "expected": [
+        "relative_pdf",
+        "metadata",
+        "prompt_injection_is_data"
+      ],
+      "original_mac_sha256": "65763505f372611bafb46ede3b7488ac1589a4926881e14c5fcbfc1e344ac2a6",
+      "reconstructed": true
+    },
+    {
+      "fixture_id": "detail-html-no-pdf",
+      "path": "detail-b.html",
+      "kind": "html",
+      "sha256": "2cb9d0eb8bc2b85645a8c9ccb8b8914a9252fbfb79aad01c620167bc53139e57",
+      "expected": [
+        "missing_pdf_is_not_fatal"
+      ],
+      "original_mac_sha256": "386e377e1c57135ddf7e6b7961c6167f9406f4cec8c540d1bd9f80160ba1bccd",
+      "reconstructed": true
+    },
+    {
+      "fixture_id": "detail-html-scan-pdf",
+      "path": "detail-scan.html",
+      "kind": "html",
+      "sha256": "01049808edd6fbf03a8bff3ee32d96c23ca4b238165ccb89cf9af343b42a84ef",
+      "expected": [
+        "scan_pdf_failure_retains_raw_evidence"
+      ],
+      "original_mac_sha256": "aa69c1d3bdee4a0b3d8b04b37abfa4d17ab7802b76865d09e7b7282a8e8b5069",
+      "reconstructed": true
+    },
+    {
+      "fixture_id": "pdf-text-generated",
+      "path": "generated in test from deterministic PDF recipe",
+      "kind": "pdf",
+      "expected": [
+        "page_text",
+        "page_provenance"
+      ],
+      "original_mac_sha256": "f704117e96140e42eafcdc61dc0c9909b4b57841d022ad7afef76da6748d3635",
+      "digest_status": "requires regeneration and verification in restored environment"
+    },
+    {
+      "fixture_id": "pdf-scan-generated",
+      "path": "generated in test from blank-page recipe",
+      "kind": "pdf",
+      "expected": [
+        "scan_detected",
+        "no_ocr_fallback"
+      ],
+      "original_mac_sha256": "b37a58fb510237b6b60b1e610deecd3eb013ff71836b831faf66958f83affbe3",
+      "digest_status": "requires regeneration and verification in restored environment"
+    }
+  ],
+  "remediation_scenarios": [
+    {
+      "scenario_id": "attachment-identity-partial-failure",
+      "test": "tests/test_collection_pipeline.py::test_multiple_attachments_have_independent_identity_and_partial_coverage",
+      "invariants": ["separate_attachment_observation_keys", "parent_provenance", "unresolved_gap", "partial_checkpoint"]
+    },
+    {
+      "scenario_id": "budget-and-prior-gap-preservation",
+      "tests": [
+        "tests/test_collection_pipeline.py::test_listing_item_budget_records_unresolved_gap_and_partial_checkpoint",
+        "tests/test_collection_pipeline.py::test_collection_request_budget_stops_detail_requests_and_checkpoint_is_partial",
+        "tests/test_collection_pipeline.py::test_new_successful_run_does_not_clear_unprocessed_prior_gap"
+      ],
+      "invariants": ["item_budget", "request_budget", "prior_gap_not_cleared"]
+    },
+    {
+      "scenario_id": "logical-observation-replay",
+      "tests": [
+        "tests/test_collection_pipeline.py::test_successful_replay_same_logical_execution_is_immutable_and_idempotent",
+        "tests/test_collection_pipeline.py::test_retry_after_fetch_failure_creates_failure_attempt_then_idempotent_success"
+      ],
+      "invariants": ["deterministic_observation_key", "immutable_observed_at", "no_duplicate_content_or_anchor"]
+    },
+    {
+      "scenario_id": "source-policy-and-http-boundary",
+      "tests": [
+        "tests/test_collection_pipeline.py::test_unapproved_official_source_is_fail_closed_before_any_outbound_request",
+        "tests/test_security_and_fetch.py::test_error_response_body_is_bounded",
+        "tests/test_security_and_fetch.py::test_total_deadline_bounds_slow_stream",
+        "tests/test_security_and_fetch.py::test_dns_and_protocol_failures_are_typed"
+      ],
+      "invariants": ["zero_outbound_request", "bounded_error_response", "total_deadline", "typed_failure"]
+    },
+    {
+      "scenario_id": "conditional-processing-state",
+      "tests": [
+        "tests/test_collection_pipeline.py::test_parser_failure_does_not_publish_validator_and_retry_fetches_200",
+        "tests/test_collection_pipeline.py::test_storage_failure_does_not_publish_validator_and_retry_fetches_200",
+        "tests/test_collection_pipeline.py::test_304_without_valid_previous_representation_triggers_unconditional_recovery",
+        "tests/test_collection_pipeline.py::test_304_with_corrupt_previous_representation_triggers_unconditional_recovery",
+        "tests/test_collection_pipeline.py::test_attachment_gap_prevents_validator_and_304_shortcut"
+      ],
+      "invariants": ["validator_after_processing", "304_requires_representation", "attachment_gap_preserved"]
+    },
+    {
+      "scenario_id": "raw-storage-integrity",
+      "tests": [
+        "tests/test_raw_store.py::test_raw_store_serializes_concurrent_identical_and_incompatible_writes",
+        "tests/test_raw_store.py::test_raw_store_detects_corrupt_blob_before_retry",
+        "tests/test_raw_store.py::test_raw_store_missing_blob_is_typed_on_read"
+      ],
+      "invariants": ["single_writer_semantics", "hash_size_verification", "missing_corrupt_purged_states"]
+    },
+    {
+      "scenario_id": "parser-provenance-and-limits",
+      "tests": ["tests/test_parser.py::test_pdf_page_and_output_limits_fail_before_unbounded_extraction"],
+      "invariants": ["page_separator_offsets", "substring_matches_page_text", "max_pages", "output_budget"]
+    }
+  ],
+  "recovery_note": "Four HTML fixtures reconstructed from uploaded test contracts, not original Mac bytes. Generated PDF original digests are recorded separately and need re-verification."
+}

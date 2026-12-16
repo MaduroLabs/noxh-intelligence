@@ -1,0 +1,27 @@
+[project]
+name = "noxh-poc-01-collection"
+version = "0.1.0"
+description = "Experimental HTML/PDF source collection PoC for NOXH Intelligence"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "noxh-poc-03-persistence",
+  "httpx>=0.28,<0.29",
+  "lxml>=5,<6",
+  "pypdf>=5,<7",
+]
+
+[dependency-groups]
+dev = [
+  "pytest>=8,<10",
+]
+
+[tool.uv.sources]
+noxh-poc-03-persistence = { path = "../poc-03-persistence", editable = false }
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.uv]
+package = true

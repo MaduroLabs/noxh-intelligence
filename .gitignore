@@ -1,0 +1,51 @@
+# Operating-system and editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Python caches, environments and generated reports
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+ENV/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.pyre/
+.coverage
+coverage.xml
+htmlcov/
+build/
+dist/
+*.egg-info/
+*.whl
+*.tar.gz
+*.log
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+*.secret
+*.secrets
+*.pem
+*.key
+*.p12
+secrets/
+credentials/
+
+# Local databases, exports and dumps
+*.dump
+*.backup
+*.sql
+*.sql.gz
+*.sqlite
+*.sqlite3
+
+# Downloaded dependency artifacts; never commit the wheelhouse
+recovery/docker-artifacts/
+**/wheelhouse/

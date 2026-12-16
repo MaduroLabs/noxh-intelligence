@@ -9,7 +9,7 @@ Phạm vi chỉ là POC-03. Không bao gồm POC-01, POC-04 hoặc POC-05; do đ
 - Python trong image: 3.12.x; `pyproject.toml` giữ `>=3.12,<3.13`.
 - Host Python 3.14 không được dùng để chạy PoC và không làm thay đổi runtime.
 - `uv` được cài trong image (`0.9.17`), không cần cài uv trên host.
-- PostgreSQL Compose candidate: `postgres:19`, chạy ARM64 trên Mac được kiểm chứng.
+- PostgreSQL Compose candidate: `postgres:19`, chạy ARM64 trên Mac và x86-64 trên Ubuntu recovery checkpoint.
 - Dependency được khóa trong `uv.lock`; Dockerfile dùng `uv sync --locked`.
 
 ## Chạy trên macOS ARM64
@@ -25,7 +25,7 @@ docker compose run --rm test pytest
 
 Service `test` chạy code đã được copy vào image, không bind-mount workspace. Cách này vẫn hoạt động khi workspace nằm trên ổ ngoài chưa được Docker Desktop share; sau khi sửa code cần chạy lại `docker compose build test`.
 
-PostgreSQL chỉ bind vào `127.0.0.1:55432`. Volume remediation hiện tại là `noxh-poc03-pgdata-v19-r2` và thuộc PoC-03; được giữ lại khi chạy `docker compose down`. Volume cũ `noxh-poc03-pgdata-v19` cũng được giữ nguyên, không migrate âm thầm. Không dùng `docker compose down -v` nếu chưa muốn xóa dữ liệu PoC.
+PostgreSQL chỉ bind vào `127.0.0.1:55432`. Volume remediation hiện tại trên Ubuntu là `noxh-poc03-pgdata-v19-ubuntu-x86-r2` và thuộc PoC-03; được giữ lại khi chạy `docker compose down`. Các volume recovery/Mac cũ được giữ nguyên, không migrate âm thầm. Không dùng `docker compose down -v` nếu chưa muốn xóa dữ liệu PoC.
 
 Để xem trạng thái:
 
@@ -36,7 +36,7 @@ docker compose logs --no-color postgres
 
 ## Chạy trên Ubuntu Linux x86-64
 
-Dùng cùng các lệnh ở trên trong thư mục PoC. Cần Docker Engine/Compose có quyền pull `python:3.12-slim-bookworm` và `postgres:19`. Kết quả Ubuntu x86-64 chưa được chạy trong checkpoint này; đây là hướng dẫn tái lập, không phải bằng chứng pass.
+Dùng compose để chạy PostgreSQL riêng trong thư mục PoC. Recovery checkpoint Ubuntu x86-64 đã đạt 19/19 tests trên fresh volume. Offline test-image build tái lập từ repository root bằng `./recovery/build-offline-test-images.sh`; script yêu cầu wheelhouse và cached `python:3.12-slim-bookworm`, sau đó build với `--network none`.
 
 Nếu cần xác nhận architecture trước khi chạy:
 
@@ -65,6 +65,6 @@ Bộ test sử dụng dữ liệu synthetic inline, không có PII/credential. C
 - `raw_evidence` trong PoC chỉ lưu metadata/hash/storage key; raw blob adapter thật chưa thuộc POC này.
 - `metadata.create_all/drop_all` được dùng bên trong migration draft của PoC; đây chưa phải migration policy production.
 - Khi initial migration/schema của PoC chưa phát hành thay đổi, dùng volume/database dedicated mới (đổi suffix volume như `-r2`); không áp dụng schema mới âm thầm lên volume cũ đã có Alembic revision.
-- Chưa kiểm chứng Ubuntu x86-64, multi-arch manifest build, VPS 4 GB, throughput, p95/p99, backup/restore, parser isolation, outbox, checkpoint hoặc lease/fencing.
+- Chưa kiểm chứng multi-arch manifest build, VPS 4 GB, throughput, p95/p99, backup/restore, parser isolation, outbox, checkpoint hoặc lease/fencing.
 - `POSTGRES_HOST_AUTH_METHOD=trust` chỉ dành cho database local PoC bind loopback; không dùng cho production.
 - `postgres:19` là candidate được đo trong PoC, không phải PostgreSQL major đã được baseline chốt cho production.
