@@ -851,8 +851,113 @@ def test_conditional_representation_is_restored_for_a_new_collection_run(
 
         assert first.disposition == ItemDisposition.OBSERVED
         assert second.disposition == ItemDisposition.NOT_MODIFIED
-        assert second.observation_id == first.observation_id
+        assert second.observation_id != first.observation_id
+        assert second.content_version_id == first.content_version_id
+        assert second.raw_references == first.raw_references[:1]
+        observations = conn.execute(
+            select(observation).where(
+                observation.c.collection_run_id.in_([first_run_id, second_run_id])
+            )
+        ).mappings().all()
+        assert len(observations) == 2
         assert state.conditional_requests == [None, '"v1"']
+
+
+def test_same_native_id_with_changed_resource_url_does_not_reuse_validator(
+    engine, source_context, fixture_server, tmp_path
+):
+    base, state = fixture_server
+    source_id, entry_id, first_run_id = source_context
+    first_item = ListingItem(
+        stable_item_key="url-moved-item",
+        locator=f"{base}/detail/etag",
+        detail_locator=f"{base}/detail/etag",
+        native_id="HN-URL-MOVED",
+    )
+    second_item = ListingItem(
+        stable_item_key="url-moved-item",
+        locator=f"{base}/detail/etag-alt",
+        detail_locator=f"{base}/detail/etag-alt",
+        native_id="HN-URL-MOVED",
+    )
+    policy = URLSecurityPolicy(
+        allowed_hosts=frozenset({"127.0.0.1"}),
+        allow_local_test=True,
+        allowed_ports={int(base.rsplit(":", 1)[1])},
+    )
+    with engine.begin() as conn:
+        first_pipeline = CollectionPipeline(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            collection_run_id=first_run_id,
+            adapter=make_adapter(base, policy),
+            raw_store=LocalFilesystemRawEvidenceStore(tmp_path),
+            mode=CollectionMode.BACKFILL,
+        )
+        first = asyncio.run(first_pipeline.collect_item(first_item))
+        second_run_id = create_collection_run(
+            conn, source_id=source_id, entry_point_id=entry_id, mode="backfill"
+        )
+        second_pipeline = CollectionPipeline(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            collection_run_id=second_run_id,
+            adapter=make_adapter(base, policy),
+            raw_store=LocalFilesystemRawEvidenceStore(tmp_path),
+            mode=CollectionMode.BACKFILL,
+        )
+        second = asyncio.run(second_pipeline.collect_item(second_item))
+
+        assert first.disposition == ItemDisposition.OBSERVED
+        assert second.disposition == ItemDisposition.OBSERVED
+        assert second.content_version_id != first.content_version_id
+        assert state.conditional_requests == [None, None]
+
+
+def test_http_304_replay_has_current_check_observation_without_duplicate_representation(
+    engine, source_context, fixture_server, tmp_path
+):
+    base, state = fixture_server
+    source_id, entry_id, run_id = source_context
+    item = ListingItem(
+        stable_item_key="304-replay-current-run",
+        locator=f"{base}/detail/etag",
+        detail_locator=f"{base}/detail/etag",
+        native_id="HN-304-REPLAY",
+    )
+    policy = URLSecurityPolicy(
+        allowed_hosts=frozenset({"127.0.0.1"}),
+        allow_local_test=True,
+        allowed_ports={int(base.rsplit(":", 1)[1])},
+    )
+    with engine.begin() as conn:
+        pipeline = CollectionPipeline(
+            conn,
+            source_id=source_id,
+            entry_point_id=entry_id,
+            collection_run_id=run_id,
+            adapter=make_adapter(base, policy),
+            raw_store=LocalFilesystemRawEvidenceStore(tmp_path),
+            mode=CollectionMode.BACKFILL,
+        )
+        first = asyncio.run(pipeline.collect_item(item))
+        second = asyncio.run(pipeline.collect_item(item))
+        replay = asyncio.run(pipeline.collect_item(item))
+        rows = conn.execute(
+            select(observation).where(observation.c.collection_run_id == run_id)
+        ).mappings().all()
+
+        assert first.disposition == ItemDisposition.OBSERVED
+        assert second.disposition == ItemDisposition.NOT_MODIFIED
+        assert replay.disposition == ItemDisposition.NOT_MODIFIED
+        assert second.observation_id == replay.observation_id
+        assert second.observation_id != first.observation_id
+        assert second.content_version_id == first.content_version_id
+        assert second.raw_references == first.raw_references[:1]
+        assert len(rows) == 2
+        assert state.conditional_requests == [None, '"v1"', '"v1"']
 
 
 def test_newer_failure_invalidates_old_validator_before_retry(
@@ -955,8 +1060,10 @@ def test_same_locator_keeps_conditional_cache_separate_by_stable_item(
             ItemDisposition.NOT_MODIFIED,
         ]
         assert first_results[0].observation_id != first_results[1].observation_id
-        assert second_results[0].observation_id == first_results[0].observation_id
-        assert second_results[1].observation_id == first_results[1].observation_id
+        assert second_results[0].observation_id != first_results[0].observation_id
+        assert second_results[1].observation_id != first_results[1].observation_id
+        assert second_results[0].content_version_id == first_results[0].content_version_id
+        assert second_results[1].content_version_id == first_results[1].content_version_id
         assert state.conditional_requests == [None, None, '"v1"', '"v1"']
 
 
@@ -1153,6 +1260,7 @@ def test_304_without_valid_previous_representation_triggers_unconditional_recove
             mode=CollectionMode.BACKFILL,
         )
         pipeline.validators[item.stable_item_key] = ('"v1"', None)
+        pipeline._validator_locators[item.stable_item_key] = item.detail_locator
         result = asyncio.run(pipeline.collect_item(item))
         assert result.disposition == ItemDisposition.OBSERVED
         assert result.unresolved_gap is False

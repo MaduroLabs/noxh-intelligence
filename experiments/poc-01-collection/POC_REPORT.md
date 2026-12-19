@@ -162,6 +162,8 @@ Sau independent targeted review, final remediation được build và chạy l�
 
 Regression coverage mới gồm: observation collision giữa HTML/PDF/listing bytes giống nhau; same-locator cache theo stable item; newer failure không resurrect validator; corrupt attachment chặn HTTP 304 shortcut; historical gap A→success→B→new failure; multi-page blank/mixed-text PDF scan; malformed locator, source mismatch và external redirect hop typed failure. Kết quả này chỉ xác minh Mac ARM64; không tuyên bố final targeted remediation đã chạy trên Ubuntu x86-64.
 
+POC-04 integration preflight chạy lại sau final targeted remediation: validator cache đã bind với effective resource URL/redirect destination, nên cùng native ID nhưng URL đổi không gửi validator cũ; HTTP 304 tạo current-run Observation deterministic và link lại representation gốc mà không tạo duplicate RawEvidence/ContentVersion. Hai regression này nằm trong **61 passed** nói trên. Đây chỉ là preflight cho POC-04, không thay đổi phạm vi POC-01 thành production collection.
+
 ## 8. Resource observations
 
 Mac ARM64 resource values below are historical. Ubuntu remediation test run used 8 CPU, 7.5 GiB RAM and Docker Engine 29.1.3; its exact post-run stats were not treated as a production benchmark:

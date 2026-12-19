@@ -103,6 +103,13 @@ class FixtureHandler(BaseHTTPRequestHandler):
                 self._send(304, b"", ETag='"v1"')
             else:
                 self._send(200, b"<html><body><p>Conditional detail</p></body></html>", ETag='"v1"')
+        elif path == "/detail/etag-alt":
+            with self.state.lock:
+                self.state.conditional_requests.append(self.headers.get("If-None-Match"))
+            if self.headers.get("If-None-Match") == '"v1"':
+                self._send(304, b"", ETag='"v1"')
+            else:
+                self._send(200, b"<html><body><p>Different resource bytes</p></body></html>", ETag='"v1"')
         elif path == "/detail/conditional-flaky":
             with self.state.lock:
                 self.state.conditional_flaky_calls += 1

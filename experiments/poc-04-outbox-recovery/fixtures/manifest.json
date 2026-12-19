@@ -1,0 +1,16 @@
+{
+  "fixture_set": "poc04-synthetic-recovery-v1",
+  "live_collection": false,
+  "source": "tests/support.py",
+  "raw_payloads": [
+    "raw fixture A",
+    "transaction rollback payload",
+    "metadata transaction crash payload"
+  ],
+  "failure_matrix": "../FAILURE_INJECTION_MATRIX.md",
+  "notes": [
+    "No official-source request was made.",
+    "Raw bytes are synthetic and are not restored from a purged source.",
+    "Hard-crash workers use os._exit(70) only inside tests."
+  ]
+}

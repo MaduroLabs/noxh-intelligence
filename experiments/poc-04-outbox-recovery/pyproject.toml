@@ -1,0 +1,31 @@
+[project]
+name = "noxh-poc-04-outbox-recovery"
+version = "0.1.0"
+description = "Experimental transactional outbox, crash recovery and idempotent consumer PoC"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "alembic>=1.14,<2",
+  "noxh-poc-01-collection",
+  "noxh-poc-03-persistence",
+  "psutil>=6,<8",
+  "pydantic>=2,<3",
+  "psycopg[binary]>=3.2,<4",
+  "sqlalchemy>=2,<2.1",
+]
+
+[dependency-groups]
+dev = [
+  "pytest>=8,<10",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.uv.sources]
+noxh-poc-01-collection = { path = "../poc-01-collection" }
+noxh-poc-03-persistence = { path = "../poc-03-persistence" }
+
+[tool.uv]
+package = true

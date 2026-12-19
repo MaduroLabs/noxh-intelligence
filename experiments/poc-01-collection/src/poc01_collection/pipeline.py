@@ -44,12 +44,15 @@ from .raw_store import LocalFilesystemRawEvidenceStore, RawArtifact, RawStoreErr
 @dataclass(frozen=True)
 class _CachedRepresentation:
     stable_item_key: str
+    resource_locator: str
     payload: bytes
     content_type: str
     etag: str | None
     last_modified: str | None
     source_item_id: UUID
     observation_id: UUID
+    representation_observation_id: UUID
+    raw_evidence_id: UUID
     content_version_id: UUID
     raw_reference: str
 
@@ -78,6 +81,7 @@ class CollectionPipeline:
         # Cache identity is the source-scoped stable item, not the locator.
         # Different items may legitimately share a locator during a run.
         self.validators: dict[str, tuple[str | None, str | None]] = {}
+        self._validator_locators: dict[str, str] = {}
         self._representations: dict[str, _CachedRepresentation] = {}
         self._requests_used = 0
         self._attachments_used = 0
@@ -110,6 +114,8 @@ class CollectionPipeline:
                 collection_item_ledger.c.source_item_id,
                 collection_item_ledger.c.observation_id,
                 collection_item_ledger.c.content_version_id,
+                observation.c.locator.label("resource_locator"),
+                observation.c.raw_evidence_id,
                 raw_evidence.c.storage_key,
                 raw_evidence.c.raw_hash,
                 raw_evidence.c.size_bytes,
@@ -168,23 +174,55 @@ class CollectionPipeline:
                 continue
             payload = self._read_verified_raw(row)
             if payload is None or not self._attachments_are_complete(
-                parent_observation_id=row["observation_id"],
+                parent_observation_id=self._representation_observation_id(row),
                 parent_stable_item_key=stable_item_key,
             ):
                 continue
+            representation_observation_id = self._representation_observation_id(row)
             cached = _CachedRepresentation(
                 stable_item_key=stable_item_key,
+                resource_locator=row["resource_locator"] or row["locator"],
                 payload=payload,
                 content_type=row["content_type"] or "application/octet-stream",
                 etag=row["etag"],
                 last_modified=row["last_modified"],
                 source_item_id=row["source_item_id"],
                 observation_id=row["observation_id"],
+                representation_observation_id=representation_observation_id,
+                raw_evidence_id=row["raw_evidence_id"],
                 content_version_id=row["content_version_id"],
                 raw_reference=row["storage_key"],
             )
             self._representations[stable_item_key] = cached
             self.validators[stable_item_key] = (cached.etag, cached.last_modified)
+            self._validator_locators[stable_item_key] = cached.resource_locator
+
+    def _representation_observation_id(self, row) -> UUID:
+        """Return the original completed observation behind a 304 ledger row.
+
+        A 304 check has its own observation for the current collection run, but
+        attachment coverage belongs to the original representation observation.
+        The lookup is deliberately constrained to the same immutable content
+        version so a newer representation cannot inherit an older attachment
+        set.
+        """
+        if row["disposition"] != ItemDisposition.NOT_MODIFIED.value:
+            return row["observation_id"]
+        original = self.conn.execute(
+            select(collection_item_ledger.c.observation_id)
+            .where(
+                collection_item_ledger.c.source_id == self.source_id,
+                collection_item_ledger.c.stable_item_key == row["stable_item_key"],
+                collection_item_ledger.c.item_kind == "content",
+                collection_item_ledger.c.disposition == ItemDisposition.OBSERVED.value,
+                collection_item_ledger.c.unresolved_gap == "false",
+                collection_item_ledger.c.content_version_id == row["content_version_id"],
+                collection_item_ledger.c.observation_id.is_not(None),
+            )
+            .order_by(collection_item_ledger.c.updated_at.desc(), collection_item_ledger.c.id.desc())
+            .limit(1)
+        ).scalar_one_or_none()
+        return original or row["observation_id"]
 
     def _read_verified_raw(self, row) -> bytes | None:
         if row["availability_state"] != "available":
@@ -237,6 +275,7 @@ class CollectionPipeline:
 
     def _invalidate_cached_representation(self, item: ListingItem) -> None:
         self.validators.pop(item.stable_item_key, None)
+        self._validator_locators.pop(item.stable_item_key, None)
         self._representations.pop(item.stable_item_key, None)
 
     @staticmethod
@@ -715,7 +754,17 @@ class CollectionPipeline:
             self.adapter.authorize(self.mode, "detail")
         except AdapterFailure as exc:
             return self._record_failure(item=item, locator=locator, failure=exc.failure, detail=exc.detail)
-        etag, last_modified = self.validators.get(item.stable_item_key, (None, None))
+        cached_for_item = self._representations.get(item.stable_item_key)
+        if cached_for_item is not None and cached_for_item.resource_locator != locator:
+            # A native ID can legitimately move to a different resource. Never
+            # send a validator or reuse bytes from the old representation by
+            # stable item identity alone.
+            self._invalidate_cached_representation(item)
+            cached_for_item = None
+        if self._validator_locators.get(item.stable_item_key) == locator:
+            etag, last_modified = self.validators.get(item.stable_item_key, (None, None))
+        else:
+            etag, last_modified = (None, None)
         try:
             detail = await self.adapter.fetch_detail(
                 item,
@@ -746,7 +795,7 @@ class CollectionPipeline:
                 cached is not None
                 and cached_payload == cached.payload
                 and self._attachments_are_complete(
-                    parent_observation_id=cached.observation_id,
+                    parent_observation_id=cached.representation_observation_id,
                     parent_stable_item_key=item.stable_item_key,
                 )
             )
@@ -780,6 +829,24 @@ class CollectionPipeline:
                         response=detail,
                     )
             else:
+                check_observation_id = self._observation(
+                    item=item,
+                    locator=cached.resource_locator,
+                    raw_id=cached.raw_evidence_id,
+                    source_item_id=cached.source_item_id,
+                    state="succeeded",
+                    failure_reason=None,
+                    logical_identity=(
+                        f"html:not-modified:{cached.raw_evidence_id}:"
+                        f"{cached.content_version_id}"
+                    ),
+                )
+                link_observation_content(
+                    self.conn,
+                    observation_id=check_observation_id,
+                    content_version_id=cached.content_version_id,
+                    link_kind="observed",
+                )
                 record_item(
                     self.conn,
                     source_id=self.source_id,
@@ -789,7 +856,7 @@ class CollectionPipeline:
                     locator=locator,
                     disposition=ItemDisposition.NOT_MODIFIED.value,
                     source_item_id=cached.source_item_id,
-                    observation_id=cached.observation_id,
+                    observation_id=check_observation_id,
                     content_version_id=cached.content_version_id,
                     etag=detail.etag or cached.etag,
                     last_modified=detail.last_modified or cached.last_modified,
@@ -798,16 +865,31 @@ class CollectionPipeline:
                     unresolved_gap=False,
                 )
                 self._mark_processed(item.stable_item_key, resolved=True)
+                self._representations[item.stable_item_key] = _CachedRepresentation(
+                    stable_item_key=cached.stable_item_key,
+                    resource_locator=cached.resource_locator,
+                    payload=cached.payload,
+                    content_type=cached.content_type,
+                    etag=detail.etag or cached.etag,
+                    last_modified=detail.last_modified or cached.last_modified,
+                    source_item_id=cached.source_item_id,
+                    observation_id=check_observation_id,
+                    representation_observation_id=cached.representation_observation_id,
+                    raw_evidence_id=cached.raw_evidence_id,
+                    content_version_id=cached.content_version_id,
+                    raw_reference=cached.raw_reference,
+                )
                 return CollectionResult(
                     stable_item_key=item.stable_item_key,
                     disposition=ItemDisposition.NOT_MODIFIED,
                     source_item_id=str(cached.source_item_id),
-                    observation_id=str(cached.observation_id),
+                    observation_id=str(check_observation_id),
                     content_version_id=str(cached.content_version_id),
                     requests=self._requests_used - request_start,
                     fetch_seconds=time.monotonic() - started,
                     attachment_coverage="complete",
                     coverage_state="covered",
+                    raw_references=(cached.raw_reference,),
                 )
         if not detail.ok:
             self._invalidate_cached_representation(item)
@@ -909,14 +991,18 @@ class CollectionPipeline:
         self._mark_processed(item.stable_item_key, resolved=not unresolved_attachments)
         if not unresolved_attachments:
             self.validators[item.stable_item_key] = (detail.etag, detail.last_modified)
+            self._validator_locators[item.stable_item_key] = detail.url
             self._representations[item.stable_item_key] = _CachedRepresentation(
                 stable_item_key=item.stable_item_key,
+                resource_locator=detail.url,
                 payload=detail.content,
                 content_type=detail.content_type or "application/octet-stream",
                 etag=detail.etag,
                 last_modified=detail.last_modified,
                 source_item_id=source_item_id,
                 observation_id=observation_id,
+                representation_observation_id=observation_id,
+                raw_evidence_id=raw_id,
                 content_version_id=content_id,
                 raw_reference=artifact.storage_key,
             )
