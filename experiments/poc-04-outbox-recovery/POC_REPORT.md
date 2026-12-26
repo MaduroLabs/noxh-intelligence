@@ -11,7 +11,7 @@ POC-04 experimental vertical slice **PASS có điều kiện trên MacBook Air M
 - `uv lock --check`: **PASS**.
 - `git diff --check`: **PASS**.
 
-Đây là bằng chứng experimental, không phải production application, exactly-once transport hay benchmark VPS. Final suite đã được chạy lại trên Linux x86-64 của Codex Cloud bằng Python host và PostgreSQL 19 container; Docker test-image build bị **BLOCKED** bởi certificate của môi trường khi `pip` tải `uv`, nên không gọi đây là Docker-image PASS. Không live collect, không gọi API có phí, không dùng broker ngoài, không triển khai POC-05.
+Đây là bằng chứng experimental, không phải production application, exactly-once transport hay benchmark VPS. Final suite đã được chạy lại trên Linux x86-64 của Codex Cloud bằng Python host và PostgreSQL 19 container; Docker test-image build bị **BLOCKED** bởi certificate của môi trường khi `pip` tải `uv`, nên không gọi đây là Docker-image PASS. Không live collect, không gọi API có phí hoặc dùng broker ngoài; POC-05 được đánh giá ở workspace riêng.
 
 ## 1. Lịch sử preflight và phạm vi
 
@@ -187,7 +187,7 @@ PostgreSQL 19 + SQLAlchemy Core + psycopg cung cấp transaction/constraint th�
 ## 7. Giới hạn còn lại
 
 - Final POC-04 test suite đã chạy trên Linux x86-64 host với PostgreSQL thật; Docker test-image build còn BLOCKED bởi certificate môi trường nên chưa có Docker-image acceptance cho x86-64.
-- Chưa có broker, distributed queue, lease/fencing, production scheduler, concurrent checkpoint ownership hoặc POC-05.
+- Chưa có broker, distributed queue, production scheduler hoặc production-scale concurrent checkpoint ownership trong phạm vi POC-04.
 - Filesystem/DB không có distributed transaction; raw restore policy và orphan cleanup automation chưa có.
 - Không có production parser sandbox/OCR/live collection/API có phí/VPS benchmark.
 - PostgreSQL trust authentication và synthetic fixtures chỉ phù hợp PoC loopback.

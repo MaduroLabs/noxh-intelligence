@@ -11,7 +11,7 @@
 - Logical execution là content-scoped bounded key; `intent_observation` giữ provenance theo Observation/run/entry point/mode/stage để replay không làm mất lịch sử.
 - Collection checkpoint của POC-01 không bị sửa; `poc04_processing_watermark` là scope riêng.
 
-Không có broker ngoài, Redis/Kafka/RabbitMQ, AI provider, lease/fencing, scheduler production, OCR, live collection hoặc POC-05 implementation.
+Không có broker ngoài, Redis/Kafka/RabbitMQ, AI provider, lease/fencing, scheduler production, OCR hoặc live collection. POC-05 được triển khai ở workspace experiment riêng theo POC_PLAN.
 
 ## Chạy trên Mac ARM64
 
