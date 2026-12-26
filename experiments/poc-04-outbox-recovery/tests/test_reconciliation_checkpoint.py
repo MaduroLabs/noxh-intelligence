@@ -3,7 +3,7 @@ from __future__ import annotations
 from sqlalchemy import delete, func, select, update
 
 from poc03_persistence.schema import normalized_data
-from poc03_persistence.service import now_utc
+from poc03_persistence.service import create_collection_run, create_entry_point, now_utc
 from poc04_outbox.core import Dispatcher, advance_processing_watermark, reconcile
 from poc04_outbox.schema import (
     consumer_receipt,
@@ -315,3 +315,62 @@ def test_reconciliation_detects_stale_covered_watermark(engine, raw_store):
     make_bundle(engine, raw_store, context, stable_item_key="item-b")
     findings = reconcile(engine, raw_store)
     assert any(finding.issue_kind == "stale_covered_watermark" for finding in findings)
+
+
+def test_watermark_rejects_tampered_scope_association(engine, raw_store):
+    context = create_context(engine, suffix="watermark-tampered-association")
+    bundle = make_bundle(engine, raw_store, context)
+    assert Dispatcher(engine).dispatch_once() is not None
+
+    with engine.begin() as conn:
+        wrong_entry_point_id = create_entry_point(
+            conn,
+            source_id=context.source_id,
+            locator="https://fixture.invalid/wrong-watermark-entry",
+        )
+        wrong_run_id = create_collection_run(
+            conn,
+            source_id=context.source_id,
+            entry_point_id=wrong_entry_point_id,
+            mode=context.mode,
+        )
+        conn.execute(
+            update(intent_observation)
+            .where(
+                intent_observation.c.intent_id == bundle.intent_id,
+                intent_observation.c.observation_id == bundle.observation_id,
+            )
+            .values(
+                entry_point_id=wrong_entry_point_id,
+                collection_run_id=wrong_run_id,
+            )
+        )
+
+    assert advance_processing_watermark(engine, bundle.intent_id) is False
+    with engine.connect() as conn:
+        assert conn.execute(select(func.count()).select_from(processing_watermark)).scalar_one() == 0
+    findings = reconcile(engine, raw_store)
+    assert any(
+        finding.issue_kind == "metadata_invalid_intent_association"
+        for finding in findings
+    )
+
+
+def test_watermark_rejects_success_without_durable_outbox(engine, raw_store):
+    context = create_context(engine, suffix="watermark-missing-outbox-after-success")
+    bundle = make_bundle(engine, raw_store, context)
+    assert Dispatcher(engine).dispatch_once() is not None
+    with engine.begin() as conn:
+        conn.execute(delete(outbox_message).where(outbox_message.c.intent_id == bundle.intent_id))
+
+    assert advance_processing_watermark(engine, bundle.intent_id) is False
+    with engine.connect() as conn:
+        watermark = conn.execute(select(processing_watermark)).mappings().one()
+    assert watermark["coverage_state"] == "partial"
+    assert watermark["unresolved_gap"] is True
+    findings = reconcile(engine, raw_store)
+    assert any(
+        finding.issue_kind == "missing_outbox"
+        and finding.entity_key == str(bundle.intent_id)
+        for finding in findings
+    )

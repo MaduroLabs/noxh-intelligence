@@ -15,6 +15,6 @@ Các boundary quan trọng được inject trong subprocess bằng `os._exit(70)
 | I | Sau processing success, trước watermark update | Receipt/mutation có, watermark chưa update | Receipt/mutation có, watermark absent; outbox dispatched | Reconcile/replay, update watermark | Watermark không vượt gap | PASS |
 | J | Restart khi còn nhiều unresolved downstream | Hai intent pending; child claim một intent | Một dispatched không receipt, một pending | Restart scanner drain cả hai | Không starvation, cả hai có durable receipt | PASS |
 
-Kết quả: **10/10 scenarios PASS**. `os._exit()` chỉ dùng trong test subprocess; không triển khai crash hook trong production application.
+Kết quả historical trên Mac ARM64: **10/10 scenarios PASS**. Suite được chạy lại trên Codex Cloud Linux x86-64 host trong PostgreSQL 19 container và vẫn **10/10 PASS**; Docker test image chưa build được do certificate môi trường. `os._exit()` chỉ dùng trong test subprocess; không triển khai crash hook trong production application.
 
 Scenarios E/F/G đều assert recovery result `processed`, đúng `intent_id` có đúng một durable `consumer_receipt`, đúng một protected `NormalizedData` mutation và outbox state `acked`; hard-crash subprocess vẫn giữ nguyên boundary injection.

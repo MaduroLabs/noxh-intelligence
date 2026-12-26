@@ -848,10 +848,16 @@ def _scope_resolution(
     rows = conn.execute(
         select(
             observation.c.id.label("observation_id"),
+            observation.c.source_id.label("observation_source_id"),
+            observation.c.entry_point_id.label("observation_entry_point_id"),
+            observation.c.collection_run_id.label("observation_collection_run_id"),
             observation.c.source_item_id,
             observation.c.observed_at.label("observation_observed_at"),
+            collection_run.c.run_mode.label("observation_mode"),
             source_item.c.identity_key.label("item_identity"),
             intent_observation.c.id.label("intent_observation_id"),
+            intent_observation.c.observation_id.label("association_observation_id"),
+            intent_observation.c.source_id.label("association_source_id"),
             intent_observation.c.created_at.label("association_created_at"),
             intent_observation.c.entry_point_id.label("association_entry_point_id"),
             intent_observation.c.collection_run_id.label("association_collection_run_id"),
@@ -860,7 +866,22 @@ def _scope_resolution(
             intent_observation.c.stable_item_key.label("association_stable_item_key"),
             intent_observation.c.content_version_id.label("association_content_version_id"),
             intent_observation.c.observation_content_link_id.label("association_link_id"),
+            observation_content_link.c.observation_id.label("link_observation_id"),
+            observation_content_link.c.content_version_id.label("link_content_version_id"),
+            observation_content_link.c.source_item_id.label("link_source_item_id"),
+            content_version.c.source_item_id.label("content_source_item_id"),
             processing_intent,
+            outbox_message.c.id.label("outbox_id"),
+            outbox_message.c.delivery_state,
+            consumer_receipt.c.id.label("receipt_id"),
+            consumer_receipt.c.idempotency_key.label("receipt_idempotency_key"),
+            consumer_receipt.c.input_hash.label("receipt_input_hash"),
+            consumer_receipt.c.processing_state.label("receipt_processing_state"),
+            consumer_receipt.c.normalized_data_id.label("receipt_normalized_data_id"),
+            normalized_data.c.content_version_id.label("mutation_content_version_id"),
+            normalized_data.c.normalized_hash.label("mutation_hash"),
+            normalized_data.c.normalized_text.label("mutation_text"),
+            normalized_data.c.normalizer_version.label("mutation_normalizer_version"),
         )
         .select_from(
             observation
@@ -880,6 +901,27 @@ def _scope_resolution(
                     processing_intent.c.stage_key == stage_key,
                 ),
             )
+            .outerjoin(
+                observation_content_link,
+                observation_content_link.c.id
+                == intent_observation.c.observation_content_link_id,
+            )
+            .outerjoin(
+                content_version,
+                content_version.c.id == intent_observation.c.content_version_id,
+            )
+            .outerjoin(
+                outbox_message,
+                outbox_message.c.intent_id == processing_intent.c.id,
+            )
+            .outerjoin(
+                consumer_receipt,
+                consumer_receipt.c.intent_id == processing_intent.c.id,
+            )
+            .outerjoin(
+                normalized_data,
+                normalized_data.c.id == consumer_receipt.c.normalized_data_id,
+            )
         )
         .where(
             observation.c.source_id == source_id,
@@ -889,23 +931,36 @@ def _scope_resolution(
         )
         .order_by(observation.c.observed_at, intent_observation.c.created_at, observation.c.id)
     ).mappings().all()
-    intent_ids = {row["id"] for row in rows if row["id"] is not None}
-    receipt_ids = set()
-    if intent_ids:
-        receipt_ids = set(
-            conn.execute(
-                select(consumer_receipt.c.intent_id).where(
-                    consumer_receipt.c.intent_id.in_(intent_ids)
-                )
-            ).scalars()
-        )
     latest: dict[str, dict] = {}
     missing_intent = False
+    invalid_association = False
     for row in rows:
         item_identity = row["item_identity"]
         if row["id"] is None:
             missing_intent = True
             continue
+        # The processing intent's original entry point/run may differ from a
+        # replay association's scope.  Validate the association against its
+        # own observation, while still requiring immutable content/stage
+        # identity to match the intent.
+        association_is_valid = (
+            row["association_source_id"] == row["observation_source_id"]
+            and row["association_entry_point_id"]
+            == row["observation_entry_point_id"]
+            and row["association_collection_run_id"]
+            == row["observation_collection_run_id"]
+            and row["association_mode"] == row["observation_mode"]
+            and row["source_id"] == row["association_source_id"]
+            and row["stage_key"] == row["association_stage_key"]
+            and row["stable_item_key"] == row["association_stable_item_key"]
+            and row["content_version_id"] == row["association_content_version_id"]
+            and row["link_observation_id"] == row["association_observation_id"]
+            and row["link_content_version_id"] == row["association_content_version_id"]
+            and row["link_source_item_id"] == row["content_source_item_id"]
+            and row["source_item_id"] == row["link_source_item_id"]
+        )
+        if not association_is_valid:
+            invalid_association = True
         current_order = (
             row["observation_observed_at"],
             row["association_created_at"],
@@ -919,10 +974,33 @@ def _scope_resolution(
         ) if previous else None
         if previous is None or current_order >= previous_order:
             latest[item_identity] = row
-    unresolved = missing_intent
+    unresolved = missing_intent or invalid_association
     latest_completed: dict | None = None
     for row in latest.values():
-        if row["intent_state"] != "succeeded" or row["id"] not in receipt_ids:
+        try:
+            payload = json.loads(row["payload_json"])
+        except (TypeError, json.JSONDecodeError):
+            payload = None
+        complete = (
+            payload is not None
+            and row["intent_state"] == "succeeded"
+            and row["unresolved_gap"] is False
+            and row["outbox_id"] is not None
+            and row["delivery_state"] in {"dispatched", "acked"}
+            and row["receipt_id"] is not None
+            and row["receipt_idempotency_key"] == row["idempotency_key"]
+            and row["receipt_input_hash"] == row["input_hash"]
+            and row["receipt_processing_state"] == "succeeded"
+            and row["receipt_normalized_data_id"] is not None
+            and row["mutation_content_version_id"] == row["content_version_id"]
+            and row["mutation_hash"] == row["input_hash"]
+            and row["mutation_text"] == payload.get("normalized_text")
+            and row["mutation_normalizer_version"] == payload.get("normalizer_version")
+            and payload.get("content_version_id") == str(row["content_version_id"])
+            and payload.get("processor_version") == row["processor_version"]
+            and payload.get("stage_key") == row["stage_key"]
+        )
+        if not complete:
             unresolved = True
         elif (
             latest_completed is None
@@ -939,6 +1017,64 @@ def _scope_resolution(
         ):
             latest_completed = row
     return unresolved, latest_completed
+
+
+def _watermark_association_is_valid(
+    conn: Connection,
+    *,
+    intent: dict,
+    association: dict,
+) -> bool:
+    """Verify a replay association before using it as a watermark scope.
+
+    An intent may legitimately have associations from several entry points or
+    collection runs.  Those fields therefore cannot be compared with the
+    intent's original scope, but they must match the observation and its
+    content link exactly.  This preflight prevents a corrupted association
+    from creating an empty, covered watermark in a fabricated scope.
+    """
+    row = conn.execute(
+        select(
+            observation.c.source_id,
+            observation.c.entry_point_id,
+            observation.c.collection_run_id,
+            observation.c.source_item_id,
+            collection_run.c.run_mode,
+            observation_content_link.c.observation_id.label("link_observation_id"),
+            observation_content_link.c.content_version_id.label("link_content_version_id"),
+            observation_content_link.c.source_item_id.label("link_source_item_id"),
+            content_version.c.source_item_id.label("content_source_item_id"),
+        )
+        .select_from(
+            observation
+            .join(collection_run, observation.c.collection_run_id == collection_run.c.id)
+            .join(
+                observation_content_link,
+                observation_content_link.c.id
+                == association["observation_content_link_id"],
+            )
+            .join(
+                content_version,
+                content_version.c.id == association["content_version_id"],
+            )
+        )
+        .where(observation.c.id == association["observation_id"])
+    ).mappings().first()
+    if row is None:
+        return False
+    return (
+        association["source_id"] == row["source_id"] == intent["source_id"]
+        and association["entry_point_id"] == row["entry_point_id"]
+        and association["collection_run_id"] == row["collection_run_id"]
+        and association["mode"] == row["run_mode"]
+        and association["stage_key"] == intent["stage_key"]
+        and association["stable_item_key"] == intent["stable_item_key"]
+        and association["content_version_id"] == intent["content_version_id"]
+        and row["link_observation_id"] == association["observation_id"]
+        and row["link_content_version_id"] == association["content_version_id"]
+        and row["link_source_item_id"] == row["content_source_item_id"]
+        and row["source_item_id"] == row["link_source_item_id"]
+    )
 
 
 def _upsert_processing_watermark(
@@ -1022,6 +1158,12 @@ def advance_processing_watermark(engine: Engine, intent_id: UUID) -> bool:
         ).mappings().all()
         results: list[bool] = []
         for association in associations:
+            if not _watermark_association_is_valid(
+                conn,
+                intent=current,
+                association=association,
+            ):
+                return False
             scoped_current = dict(current)
             scoped_current.update(
                 {

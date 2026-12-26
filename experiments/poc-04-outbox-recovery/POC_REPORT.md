@@ -6,12 +6,12 @@ POC-04 experimental vertical slice **PASS có điều kiện trên MacBook Air M
 
 - POC-01 final regression: **61 tests PASS**.
 - POC-03 regression: **19 tests PASS**.
-- POC-04 remediation suite: **26 tests PASS**; crash matrix **A–J: 10/10 PASS**.
+- POC-04 remediation suite: **28 tests PASS**; crash matrix **A–J: 10/10 PASS**.
 - Alembic downgrade `head -> base -> head`: **PASS**.
 - `uv lock --check`: **PASS**.
 - `git diff --check`: **PASS**.
 
-Đây là bằng chứng experimental, không phải production application, exactly-once transport, benchmark VPS hay xác minh Ubuntu x86-64. Không live collect, không gọi API có phí, không dùng broker ngoài, không triển khai POC-05.
+Đây là bằng chứng experimental, không phải production application, exactly-once transport hay benchmark VPS. Final suite đã được chạy lại trên Linux x86-64 của Codex Cloud bằng Python host và PostgreSQL 19 container; Docker test-image build bị **BLOCKED** bởi certificate của môi trường khi `pip` tải `uv`, nên không gọi đây là Docker-image PASS. Không live collect, không gọi API có phí, không dùng broker ngoài, không triển khai POC-05.
 
 ## 1. Lịch sử preflight và phạm vi
 
@@ -21,9 +21,10 @@ POC-04 experimental vertical slice **PASS có điều kiện trên MacBook Air M
 | Mac handoff | 49 | 19 | Historical theo baseline report |
 | Mac POC-01 final targeted remediation | 61 | 19 | Regression hiện tại của POC-01/03 |
 | POC-04 trước remediation này | 10 | — | Historical baseline của POC-04 |
-| POC-04 final remediation | 26 | — | Kết quả hiện tại |
+| POC-04 final remediation historical | 26 | — | Mac ARM64; kết quả trước independent review |
+| POC-04 independent review remediation | 28 | 10/10 | Codex Cloud Linux x86-64 host; PostgreSQL 19 container |
 
-Các kết quả trên đều được phân biệt theo platform; không có tuyên bố Ubuntu x86-64 cho final remediation.
+Các kết quả historical và current được phân biệt theo platform. Cloud x86-64 là host-native test run; Docker test-image build chưa hoàn tất do lỗi certificate của môi trường.
 
 ## 2. Architecture và transaction boundary
 
@@ -123,11 +124,26 @@ Reconciler hiện phát hiện:
 
 Recovery không tự tạo fake evidence/receipt/success, không silently restore purged raw và không tự xóa orphan.
 
+### 3.6 Independent technical review — P1
+
+Review đối kháng trên checkout `cdf8139` phát hiện watermark path có thể tạo `covered` giả nếu `intent_observation` bị sửa lệch scope/provenance hoặc nếu `poc04_outbox_message` bị mất sau khi consumer đã commit. Implementation cũ chỉ kiểm tra `intent_state=succeeded` và sự tồn tại của receipt; không kiểm tra association với Observation/ContentVersion/link, outbox delivery state hoặc protected mutation.
+
+**Root cause:** điều kiện coverage trong `_scope_resolution()` quá yếu và `advance_processing_watermark()` sử dụng trực tiếp scope của association mà không preflight chain.
+
+**Remediation:**
+
+- Xác minh association khớp Observation, CollectionRun/mode, Source Item, ContentVersion và ObservationContentLink; vẫn cho phép replay association hợp lệ từ entry point/run khác.
+- Chỉ coi item hoàn tất khi intent không còn gap, outbox còn durable ở `dispatched`/`acked`, receipt immutable khớp và `NormalizedData` khớp payload/content version.
+- Từ chối advance khi association bị tamper; missing outbox tạo `partial/unresolved`, không tạo `covered`.
+- Thêm regression tests cho tampered scope association và success không còn outbox.
+
+Kết quả sau remediation: **28 tests PASS**, bao gồm toàn bộ crash matrix và 2 regression mới. Independent review đạt **PASS có điều kiện** trong phạm vi experimental; các giới hạn migration/production được nêu ở mục 7 vẫn còn hiệu lực.
+
 ## 4. Crash matrix expected/actual
 
 Chi tiết ở [`FAILURE_INJECTION_MATRIX.md`](FAILURE_INJECTION_MATRIX.md). Boundary quan trọng dùng `os._exit(70)` trong subprocess; process cha đọc durable state sau khi process con chết.
 
-| Scenario | Expected invariant | Actual Mac ARM64 |
+| Scenario | Expected invariant | Actual |
 |---|---|---|
 | A trước raw write | Không raw/DB metadata | PASS |
 | B sau raw write trước metadata | Raw orphan phát hiện, không tự tạo metadata | PASS |
@@ -146,13 +162,14 @@ Kết quả crash matrix: **10/10 PASS**.
 
 | Hạng mục | Actual |
 |---|---|
-| Host/runtime | MacBook Air M3 ARM64; Python 3.12; Docker native ARM64 |
-| Docker | Client/server `28.2.2`, architecture `arm64` |
-| Database | PostgreSQL 19 thật; volume `noxh-poc04-pgdata-v19-arm64-r1` |
+| Historical host/runtime | MacBook Air M3 ARM64; Python 3.12; Docker native ARM64 |
+| Current host/runtime | Codex Cloud Linux x86-64; Python 3.12.14; Docker server `29.9.2` amd64 |
+| Current database | PostgreSQL 19 thật trong container; dedicated port `55434` |
+| Docker test-image build | **BLOCKED**: `pip` trong `python:3.12-slim-bookworm` không xác thực certificate proxy khi tải `uv==0.9.17`; không sửa Dockerfile để che blocker |
 | Dedicated DB guard | Parsed URL; database `noxh_poc04`, user `poc04`, explicit opt-in |
 | POC-01 | 61 PASS |
 | POC-03 | 19 PASS |
-| POC-04 | 26 PASS |
+| POC-04 | 28 PASS |
 | Migration | `downgrade base` rồi `upgrade head`: PASS |
 | Lockfile | `uv lock --check`: PASS |
 | Live collection | Không chạy |
@@ -169,7 +186,7 @@ PostgreSQL 19 + SQLAlchemy Core + psycopg cung cấp transaction/constraint th�
 
 ## 7. Giới hạn còn lại
 
-- Chưa chạy Ubuntu x86-64 cho final remediation/POC-04; không tuyên bố x86-64 PASS.
+- Final POC-04 test suite đã chạy trên Linux x86-64 host với PostgreSQL thật; Docker test-image build còn BLOCKED bởi certificate môi trường nên chưa có Docker-image acceptance cho x86-64.
 - Chưa có broker, distributed queue, lease/fencing, production scheduler, concurrent checkpoint ownership hoặc POC-05.
 - Filesystem/DB không có distributed transaction; raw restore policy và orphan cleanup automation chưa có.
 - Không có production parser sandbox/OCR/live collection/API có phí/VPS benchmark.
@@ -180,6 +197,6 @@ PostgreSQL 19 + SQLAlchemy Core + psycopg cung cấp transaction/constraint th�
 
 POC-01 preflight: `experiments/poc-01-collection/src/poc01_collection/pipeline.py`, `tests/conftest.py`, `tests/test_collection_pipeline.py`, `POC_REPORT.md`.
 
-POC-04 remediation: `README.md`, `POC_REPORT.md`, `FAILURE_INJECTION_MATRIX.md`, `RECOVERY_RUNBOOK.md`, `pyproject.toml`, `uv.lock`, `Dockerfile`, `docker-compose.yml`, `migrations/`, `src/poc04_outbox/`, `tests/`.
+POC-04 remediation: `src/poc04_outbox/core.py`, `tests/test_reconciliation_checkpoint.py`, `POC_REPORT.md`.
 
 Không commit và không push. Dừng tại independent review acceptance.

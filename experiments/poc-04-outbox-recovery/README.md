@@ -28,7 +28,7 @@ docker compose run --rm test uv run --locked python -m poc04_outbox.cli reconcil
 
 Không chạy `docker compose down -v`: volume là evidence của PoC và không được xóa trong acceptance review.
 
-Kết quả remediation hiện tại: POC-04 **26 tests PASS**, crash matrix **A–J 10/10 PASS** trên Docker native ARM64. POC-01/03 final regression lần lượt **61/19 PASS**; không có tuyên bố Ubuntu x86-64.
+Kết quả remediation historical: POC-04 **26 tests PASS**, crash matrix **A–J 10/10 PASS** trên Docker native ARM64. Independent review remediation trên Codex Cloud Linux x86-64 đạt **28 tests PASS**, gồm 2 regression watermark mới, với PostgreSQL 19 thật trong container. Docker test-image build hiện **BLOCKED** bởi certificate proxy khi pip tải `uv`; host-native suite là evidence x86-64, không phải Docker-image acceptance. POC-01/03 final regression lịch sử lần lượt **61/19 PASS**.
 
 ## Cấu trúc chính
 
