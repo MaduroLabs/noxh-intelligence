@@ -2,10 +2,12 @@
 
 **Phiên bản:** 0.1  
 **Ngày:** 2026-12-15  
-**Trạng thái:** Kế hoạch PoC; chưa thực hiện  
+**Trạng thái:** Kế hoạch và trạng thái cập nhật đến 2026-12-26
 **Mục tiêu:** Thu thập bằng chứng để chốt Tech Stack theo từng quyết định và rủi ro  
 
-> Tài liệu chỉ lập kế hoạch. Chưa có PoC, chưa truy cập nguồn thật ngoài các khảo sát đã ghi trong Research Baseline, chưa gọi API có phí, chưa provision VPS và chưa cài dependencies.
+> Các bảng dưới là kế hoạch/acceptance định hướng; không tự suy diễn production readiness từ test của PoC. Không có live collection, credentials, API có phí hoặc VPS production trong repository.
+
+> **Implementation update:** POC-01, POC-03 và POC-04 đã có artifacts/test reports trong `experiments/`; POC-04 đã qua independent review remediation. POC-05 đã được triển khai trong `experiments/poc-05-job-queue/` với 12 test host-native, 3 hard-crash scenarios và migration round-trip PASS trên PostgreSQL 19 Linux x86-64. Docker test-image hiện BLOCKED bởi certificate proxy; ARM64 POC-05 chưa chạy. POC-02 là milestone tiếp theo theo dependency roadmap.
 
 ## 1. Nguyên tắc và gates
 

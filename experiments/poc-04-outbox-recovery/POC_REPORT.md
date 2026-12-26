@@ -199,4 +199,4 @@ POC-01 preflight: `experiments/poc-01-collection/src/poc01_collection/pipeline.p
 
 POC-04 remediation: `src/poc04_outbox/core.py`, `tests/test_reconciliation_checkpoint.py`, `POC_REPORT.md`.
 
-Không commit và không push. Dừng tại independent review acceptance.
+POC-04 remediation kết thúc ở independent review acceptance; POC-05 đã được triển khai sau đó tại [`../poc-05-job-queue/`](../poc-05-job-queue/) theo dependency của Gate A. POC-05 có report và evidence riêng; nội dung POC-04 ở đây không mở rộng phạm vi sang queue/lease production.
