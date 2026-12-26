@@ -1,0 +1,43 @@
+name: noxh-poc05
+
+services:
+  postgres:
+    image: postgres:19
+    environment:
+      POSTGRES_DB: noxh_poc05
+      POSTGRES_USER: poc05
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "127.0.0.1:55435:5432"
+    volumes:
+      - noxh-poc05-pgdata-v19-r1:/var/lib/postgresql
+    networks:
+      - noxh-poc05-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U poc05 -d noxh_poc05"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  test:
+    build:
+      context: ../..
+      dockerfile: experiments/poc-05-job-queue/Dockerfile
+    working_dir: /workspace/experiments/poc-05-job-queue
+    environment:
+      DATABASE_URL: postgresql+psycopg://poc05@postgres:5432/noxh_poc05
+      POC05_TEST_DATABASE_URL: postgresql+psycopg://poc05@postgres:5432/noxh_poc05
+      POC05_ALLOW_DESTRUCTIVE_TEST_DB: "1"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - noxh-poc05-net
+
+volumes:
+  noxh-poc05-pgdata-v19-r1:
+    name: noxh-poc05-pgdata-v19-r1
+
+networks:
+  noxh-poc05-net:
+    name: noxh-poc05-net
