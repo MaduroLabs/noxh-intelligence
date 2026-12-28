@@ -1,145 +1,139 @@
-# POC-05 Report — Durable Job Queue, Lease/Fencing & Checkpoint
+# POC-05 Report — Job Queue, Concurrent Claim, Lease/Fencing & Checkpoint
 
-## Kết luận
+## 1. Phạm vi và quyết định dừng
 
-POC-05 **PASS có điều kiện** trong phạm vi experimental one-host workload trên Linux x86-64 của Codex Cloud, với Python 3.12.14, Docker 29.9.2 amd64 và PostgreSQL 19 thật trong container dedicated `noxh-poc05-postgres-1`.
+POC-05 kiểm chứng thin slice PostgreSQL-backed queue trên PostgreSQL 19, SQLAlchemy Core, psycopg, Alembic, uv và Docker Compose. Không triển khai production scheduler/application, broker, Redis/Kafka/RabbitMQ, lease/fencing service phân tán, VPS hay live collection. Không thay đổi Product/Research/Architecture/Domain Baseline và không chạy Ubuntu x86-64.
 
-- **12 tests PASS** trên host-native suite.
-- **3/3 hard-crash scenarios PASS** bằng subprocess `os._exit(70)`.
-- Migration `downgrade base -> upgrade head`: **PASS**.
-- `uv lock --check`, compileall và `git diff --check`: PASS trong validation cuối của working tree.
-- Docker test-image build: **BLOCKED** bởi certificate proxy khi pip tải `uv==0.9.17`; không coi host-native run là Docker-image acceptance.
+Gate A đã chọn **implementation Mac local làm canonical** theo manual architecture decision đã phê duyệt. Remote delivery branch chỉ được giữ ancestry và các remediation POC-04 tương thích; remote POC-05 queue implementation không được giữ song song.
 
-POC-05 nối tiếp POC-03 và POC-04 theo Gate A của POC_PLAN. Không thêm broker, Redis, Kafka, scheduler production hoặc thay đổi semantics của POC-04.
+Technology decision chi tiết ở [`QUEUE_DECISION.md`](QUEUE_DECISION.md): chọn queue PostgreSQL tối thiểu để kiểm chứng invariant domain; không thêm Procrastinate vì nó không loại bỏ nhu cầu fencing/protected-state/provenance/watermark layer của NOXH.
 
-## 1. Trạng thái trước khi thực hiện
+## 2. Preflight
 
-- POC-01: 61 tests PASS theo báo cáo/re-run historical của repository.
-- POC-03: 19 tests PASS theo báo cáo/re-run historical của repository.
-- POC-04: independent review đã phát hiện và sửa watermark integrity issue; remediation suite hiện 28 tests PASS, crash matrix A–J 10/10 PASS trên PostgreSQL 19 container Linux x86-64 host-native. Docker test image của POC-04 vẫn bị BLOCKED bởi cùng certificate proxy.
-- POC-05: chưa có implementation tại thời điểm pre-state; POC_PLAN xác định đây là milestone kế tiếp của Gate A và đã được triển khai trong lượt này.
+- HEAD trước khi làm: `cdf8139` — checkpoint POC-04 đã commit/push.
+- Working tree sạch trước khi tạo workspace.
+- `stash@{0} backup/mac-before-sync-20261217` được giữ nguyên, không apply.
+- Không tìm thấy `AGENTS.md` trong repository.
+- Đã đọc POC plan, tech stack proposal/evaluation, architecture/data pipeline/ADR, domain/database baseline và source/report/runbook POC-01/03/04.
 
-## 2. Thiết kế và transaction boundary
+### Gate A reconciliation preflight — 2026-12-28
 
-```text
-logical job + checkpoint item
-            |
-            v
-claim transaction:
-  lock lease_scope (FOR UPDATE SKIP LOCKED)
-  insert execution + execution_lease
-  CAS scope fencing token/current owner
-  mark job/item running + history/event
-            |
-            v
-handler -- heartbeat --> same scope/token validation
-            |
-            v
-complete/fail/cancel transaction:
-  validate scope + execution + lease + job
-  protected mutation / disposition / checkpoint
-  release lease
-```
+- Integration branch: `sync/mac-remote-reconcile-20261228`, bắt đầu từ remote delivery HEAD `a2781f3`; commit `9de159e` đã có trong ancestry.
+- POC-05 Mac canonical được đưa vào integration worktree mà không sửa workspace Mac gốc; recovery checkpoint `d9a556ef6c96e708d64f358d3e2cf4af8082b082` và các stash cũ được giữ nguyên.
+- Remote POC-05 migrations `0001_poc03_baseline -> 0002_poc05_job_queue` có schema khác với Mac chain `0001_poc05_job_queue -> 0002_association_and_coverage -> 0003_association_resource_scope -> 0004_bridge_intent_cardinality`; không có automatic in-place migration giữa hai history.
 
-Scope row là ownership serialization point. Candidate query chỉ lock scope, sau đó lock logical job; nhờ vậy hai worker cạnh tranh trên cùng scope không thể cùng tạo active owner. Lease expiry/reaper dùng cùng lock order scope → execution → lease → job để tránh lease/scope deadlock. Fencing token được lưu ở scope, execution, lease, mutation và event.
+## 3. Architecture và transaction boundary
 
-## 3. Chức năng đã implement
+### Durable identity
 
-- Idempotent enqueue theo `idempotency_key` và unique `(checkpoint_id, stable_item_key)`.
-- `claim_next()` với `FOR UPDATE OF poc05_lease_scope SKIP LOCKED`, attempt counter, stable execution key và CAS fencing token.
-- `heartbeat()` gia hạn lease atomically; stale heartbeat bị reject.
-- `reap_expired()` chuyển execution hết hạn thành stale, đưa job về retry/dead-letter và mở scope.
-- `complete()` ghi protected mutation unique theo logical job cùng execution/disposition/checkpoint/release transaction.
-- `fail()` phân biệt retryable/dead-letter, giữ stable execution key.
-- `cancel()` tạo disposition không retry và giữ unresolved gap.
-- Fencing validation chặn stale worker ghi protected state, checkpoint hoặc heartbeat.
-- Contiguous lexicographic checkpoint watermark; completion phía sau gap không advance watermark.
-- Hard crash tests cho claim rollback, worker death sau claim commit và rollback sau protected mutation.
-- Alembic baseline/queue migration, Docker Compose PostgreSQL 19, lockfile, CLI `migrate/reap`, README và recovery runbook.
+`logical_key` là SHA-256 digest bounded của namespace, source item, content hash, stage, processor version và normalizer version. Nó không chứa delivery attempt, entry point, mode, collection run hoặc observation timestamp. Vì vậy cùng content qua collection run/entry point/mode hợp lệ có thể reuse execution identity; provenance được lưu trong `job_association`, POC-04 bridge và checkpoint scope.
 
-## 4. Findings kỹ thuật trong quá trình triển khai
+`execution` là attempt cụ thể. `lease_scope` là resource ownership scope riêng; `fencing_token` tăng monotonic theo scope và không reset khi retry. Stable item key dài không làm overflow key vì chỉ digest đi vào key bounded.
 
-### 4.1 Join mapping làm sai lease scope — đã sửa
+### Transaction boundary
 
-**Root cause:** `select(logical_job, checkpoint, lease_scope)` có nhiều cột cùng tên `id`. Mapping key cuối cùng làm `row["id"]` trỏ vào lease scope thay vì logical job, khiến insert execution dùng sai foreign key.
+1. `enqueue_job()` insert logical job idempotently, tạo lease scope/checkpoint scope và optional bridge tới POC-04 intent/outbox trong PostgreSQL transaction.
+2. `claim_one()` dùng PostgreSQL `clock_timestamp()` tại boundary ownership, `FOR UPDATE SKIP LOCKED`, rồi lock resource scope; claim tạo execution + execution lease cùng transaction.
+3. `heartbeat()` và protected consumer lock scope, kiểm tra owner/execution/token/expiry/cancellation trong cùng transaction.
+4. Consumer recompute input hash từ actual immutable input, validate logical key, version và provenance trước khi ghi protected mutation.
+5. Protected mutation, receipt, checkpoint item disposition và POC-04 ACK (nếu bridge hợp lệ) commit atomically.
+6. Processing watermark update là boundary độc lập sau receipt nhưng vẫn kiểm tra current lease/fence. Crash sau receipt trước watermark để lại `watermark_pending` và có đường recovery.
 
-**Fix:** chọn các cột cần thiết bằng label riêng (`job_id`, `lease_scope_id`, ...), sau đó load scope/job rõ ràng bằng primary key. Regression được bao phủ bởi toàn bộ claim/retry/stale tests.
+Filesystem và database vẫn không có distributed transaction. Raw evidence policy của POC-04 giữ nguyên.
 
-### 4.2 Race cùng checkpoint scope — đã sửa
+## 4. Findings / remediation
 
-**Root cause:** claim cũ chọn và lock job row nhưng không serialize lease scope; hai worker có thể cùng thấy scope rảnh trước khi CAS update.
+### Durable identity và idempotent enqueue
 
-**Fix:** khóa `poc05_lease_scope` bằng `FOR UPDATE SKIP LOCKED` trước khi insert execution; CAS thêm `current_execution_id IS NULL` và fencing token cũ, kiểm tra `rowcount`. Concurrent claim test xác nhận chỉ một owner.
+Root cause là enqueue cũ coi checkpoint disposition của lần gọi hiện tại như trạng thái mới và có thể reset item terminal về pending. Remediation dùng `job_association` cho nhiều provenance hợp lệ, immutable payload comparison không đưa entry/mode/run vào logical identity, rank latest-disposition và update checkpoint atomic trong transaction. Same-rank replay không resurrect gap; rank cũ không overwrite rank mới; association mới trên job đã thành công được đánh dấu succeeded theo receipt durable.
 
-### 4.3 Watermark có thể vượt unresolved gap — đã sửa
+Regression: `test_idempotent_enqueue_and_bounded_identity`, `test_enqueue_after_success_does_not_resurrect_pending_or_regress_rank`, `test_cross_run_associations_reuse_one_receipt_without_new_pending_gap`; long stable key không overflow.
 
-**Root cause:** cập nhật `last_stable_item_key` theo completion gần nhất sẽ cho phép item B vượt item A chưa xử lý.
+### Concurrent claim, lease và fencing
 
-**Fix:** watermark chỉ advance theo contiguous lexicographic prefix; `partial/unresolved_gap=true` giữ nguyên khi completion nằm sau gap. Regression `test_checkpoint_watermark_does_not_advance_past_unresolved_gap` xác nhận A/B resume đúng.
+Finding root cause là các đường claim/expire/guard có thể acquire row theo thứ tự khác nhau và `_db_now()` dùng transaction-start timestamp. Remediation document và áp dụng canonical ordering: `logical_job -> job_association -> lease_scope -> execution -> execution_lease -> checkpoint_scope -> checkpoint_item -> POC-04 bridge -> protected_state -> consumer_receipt -> protected_mutation`. `_guard()` đối chiếu toàn bộ quan hệ durable, gọi PostgreSQL `clock_timestamp()` sau lock acquisition, kiểm tra cả scope/lease expiry và positive lease duration.
 
-### 4.4 Integrity khi scope chỉ vào execution/lease không đầy đủ — đã sửa
+Regression: subprocess concurrent claim, expiry/reclaim, stale heartbeat, tampered Claim, shared scope, cancellation, retry, renewal/reclaim race, hard-crash recovery và `test_stale_guard_rejects_after_lock_wait_using_fresh_postgres_clock` với hai PostgreSQL connections. Stale owner không ghi protected state/checkpoint; lease đã hết hạn trong lúc chờ row lock bị reject.
 
-`_expire_scope_owner()` fail closed bằng `InvariantViolation` thay vì âm thầm xóa owner pointer. `_load_owned_rows()` kiểm tra association giữa claim, checkpoint, job, execution, lease và scope trước mọi protected operation.
+### Late association của terminal logical job
 
-## 5. Failure/recovery evidence
+Root cause là logical job đã `succeeded` không còn claimable, trong khi association/bridge POC-04 mới có thể cần provenance và checkpoint scope mới. Remediation reuse compatible durable receipt, cho phép nhiều `job_association` và nhiều bridge theo association bằng migration immutable `0004_bridge_intent_cardinality.py`, validate bridge qua `poc04_intent_observation`, ACK đúng association rồi finalize scope mới. Không tạo protected mutation hoặc fake receipt; nếu receipt không hợp lệ, association giữ unresolved để recovery qua `recover_terminal_association()`.
 
-Chi tiết ở [`FAILURE_INJECTION_MATRIX.md`](FAILURE_INJECTION_MATRIX.md) và [`RECOVERY_RUNBOOK.md`](RECOVERY_RUNBOOK.md).
+Regression: `test_late_real_poc04_association_reuses_receipt_and_finalizes_new_scope` dùng intent/outbox POC-04 thật; actual giữ đúng 1 receipt và 1 protected mutation, ACK bridge mới hợp lệ và covered marker của scope mới.
 
-| Scenario | Kết quả |
+### Checkpoint semantics
+
+Root cause là `advance_processing_watermark()` có thể finalize job sau claim dù chưa có receipt, và marker caller có thể không dựa trên coverage rows. Remediation bắt buộc compatible receipt + protected mutation, serialize scope/item, tính marker/rank từ `durable_coverage_basis()`, giữ job `watermark_pending` khi scope chưa covered và không cho rank/marker regress. Collection checkpoint độc lập.
+
+Regression: direct advance chưa consume (`MissingReceiptError`), pending sau covered marker, ACK trước watermark, old replay, A/B fairness, nhiều unresolved job restart và concurrent queue coverage.
+
+### Failure recovery
+
+Failure history nằm trong `poc05_failure_record`. Retryable error vào `retry_waiting`; immutable conflict vào `dead_letter`/`needs_review`, không retry mặc định. Một item lỗi không làm scanner starvation item khác. Job identity giữ nguyên qua retry, execution attempt và token tăng.
+
+### Consumer integrity và POC-04 integration
+
+Root cause là duplicate path tin `Claim`/provenance hiện tại và chỉ kiểm tra receipt theo logical key. Remediation validate envelope trực tiếp với durable job, execution, association hợp lệ, recompute immutable input hash, versions, protected mutation/output và POC-04 intent/outbox mapping trước mutation/ACK. Receipt của association cũ được reuse khi association mới cùng logical job tương thích; payload/provenance không hợp lệ bị reject. `enqueue_job(Connection, ...)` giữ transaction caller sở hữu và rollback toàn bộ intent/bridge.
+
+### Reconciliation
+
+Reconciler giờ association-aware: kiểm tra primary job association, checkpoint item có association đúng scope/stage/stable item, bridge job/association/mapping key, missing outbox, ACK không receipt, succeeded intent không receipt, receipt/mutation incompatibility và stale covered watermark. Kiểm tra association dùng `EXISTS`, không giả định chỉ có một collection run trong scope. Regression `test_reconcile_handles_multiple_collection_run_associations_with_exists` xác nhận nhiều provenance hợp lệ không crash và không tạo false-positive; association/intent thật sự thiếu vẫn bị phát hiện. Raw findings được nhận từ raw store nếu được cung cấp; raw purged được giữ khác với missing/corrupt. Không fake evidence, fake receipt, fake success hoặc silently delete raw.
+
+### Hard-crash coverage
+
+Finding là một case cũ insert `protected_state` trực tiếp nên chưa chứng minh rollback của consumer thực tế. Remediation thêm subprocess `os._exit(70)` ngay sau protected mutation và trước receipt trong `consume()`. Actual: transaction rollback không để lại protected state, protected mutation, receipt, checkpoint success hoặc POC-04 ACK; sau expire/reclaim chỉ một logical mutation và một receipt được commit.
+
+## 5. Actual validation
+
+| Hạng mục | Actual |
 |---|---|
-| Crash trước claim commit | Không có ghost lease; claim recovery token 1 | PASS |
-| Crash sau claim commit | Reaper đánh stale; worker mới claim token 2 | PASS |
-| Crash sau protected mutation trước commit | Mutation rollback; recovery commit đúng một mutation | PASS |
-| Stale completion sau reclaim | `StaleExecutionError`; protected mutation count = 1 | PASS |
-| Stale heartbeat sau reclaim | `StaleExecutionError`; không gia hạn lease cũ | PASS |
+| Host | Docker Desktop trên Mac ARM64; source integrated được chép vào container tạm từ cached image |
+| Docker client/server | Docker Desktop 4.42.0 / Engine 28.2.2; server `linux/arm64` |
+| Database | PostgreSQL 19 thật; fresh dedicated Gate A containers/volumes, tách khỏi volumes cũ |
+| POC-05 | **26 PASS** |
+| POC-01 regression | **63 PASS** |
+| POC-03 regression | **19 PASS** |
+| POC-04 regression | **28 PASS**, gồm 2 remote watermark integrity regressions |
+| Hard crash/race | Full POC-05 gồm 3 hard-crash subprocess cases, renewal/reclaim race và bridge/reconciliation PASS; 8 critical race/crash/bridge tests lặp **3/3 lần PASS** |
+| Migration | Fresh POC-05 database: `head -> base -> head` PASS; populated schema với 2 associations cùng intent bị downgrade chặn rõ ràng, dữ liệu và head được giữ nguyên |
+| Lockfile | `uv lock --check` PASS cho POC-01/03/04/05; `compileall` Python 3.12 PASS; không thêm dependency |
+| Fresh Docker rebuild | **BLOCKED** ở Docker Desktop digest/credential resolution; cached images đã xác minh ARM64 và source integrated được chép vào container trước khi test |
+| Formatting | `git diff --check`: PASS |
+| Live collection/API trả phí | Không chạy |
+| Ubuntu x86-64 | Chưa kiểm chứng |
 
-## 6. Verification matrix
+Mốc lịch sử không bị thay thế: POC-01 Ubuntu remediation 45, Mac handoff 49, mốc final remediation trước POC-05 được báo cáo 61; regression hiện tại thực tế là 63. POC-03 historical Mac 19 và POC-04 final 26 giữ nguyên.
 
-| Hạng mục | Trạng thái | Evidence |
-|---|---|---|
-| Unit/integration queue tests | PASS | `12 passed` trên PostgreSQL 19 thật |
-| Concurrent claim | PASS | 2 thread cùng scope, 1 execution/owner |
-| Lease heartbeat/expiry/reclaim | PASS | renewal + reaper + fencing tests |
-| Retry/idempotency | PASS | stable execution key, attempt 1→2, unique protected mutation |
-| Stale write protection | PASS | stale complete/heartbeat bị reject |
-| Checkpoint gap/watermark | PASS | failed/cancelled giữ partial; contiguous prefix mới covered |
-| Hard crash recovery | PASS | 3/3 subprocess scenarios |
-| Migration upgrade/downgrade | PASS | `base -> head` round-trip test |
-| Dependency lock | PASS | `uv lock --check` |
-| Static compile | PASS | `python -m compileall` |
-| Formatting diff | PASS | `git diff --check` |
-| Docker test-image | BLOCKED | TLS/certificate proxy khi pip tải uv |
-| ARM64 POC-05 Docker run | NOT RUN | Không có native ARM64 runner trong phiên này |
-| Throughput/p95/p99/resource benchmark | NOT RUN | Ngoài phạm vi thin slice |
+## 6. Metrics / observations
 
-## 7. Acceptance criteria theo POC_PLAN
+- Lost durable jobs/intents trong assertions: 0.
+- Accepted stale writes: 0.
+- Duplicate protected mutation: 0; duplicate delivery/no-op có quan sát.
+- Double ownership: 0.
+- Permanent failure starvation: 0 trong fixture A/B.
+- Hard-crash recovery success/failure: 3/0 cho ba POC-05 hard-crash subprocess cases; renewal/reclaim race PASS; critical subset 24 executions (8 × 3) PASS.
+- Outbox lag, recovery latency, CPU, RSS và DB/raw growth: chưa đo độc lập; không suy diễn thành VPS benchmark.
 
-| Criterion | Kết quả và evidence |
-|---|---|
-| Tối đa một owner/token hợp lệ | **PASS** — scope lock + concurrent test; stale owner bị reject |
-| Token tăng đơn điệu | **PASS** — retry/reclaim assertions token 1→2 và schema nonnegative/positive checks |
-| Stale write bị reject | **PASS** — stale completion/heartbeat tạo `StaleExecutionError`, không mutation |
-| Retry giữ stable key | **PASS** — cùng `execution_key`, attempt tăng, protected mutation unique |
-| Checkpoint không skip failed/gap | **PASS** — failed/cancelled unresolved; B không advance qua A |
-| Resume được sau crash/restart | **PASS** — 3 hard-crash scenarios, reaper và replacement worker commit được |
+## 7. Migration và giới hạn còn lại
 
-## 8. Migration/compatibility/limits
+Canonical Mac chain gồm `0001_poc05_job_queue.py`, `0002_association_and_coverage.py`, `0003_association_resource_scope.py` và `0004_bridge_intent_cardinality.py`, dùng immutable versioned DDL và `poc05_alembic_version` riêng. Fresh empty database đã `head -> base -> head` thành công. Với populated schema, downgrade `0004` kiểm tra duplicate `poc04_intent_id`; nếu một intent có nhiều association thì fail rõ ràng. Các guard ở `0001`–`0003` cũng refuse destructive downgrade khi còn rows. Không tự động migrate in-place từ remote chain `0001_poc03_baseline -> 0002_poc05_job_queue`; remote experimental volumes không bị đụng tới. POC-04 prerequisite vẫn có technical debt migration 0001/0002 phụ thuộc live metadata và downgrade 0003 compatibility no-op; POC-05 không mở rộng debt đó. Production scaffolding sau này phải dùng immutable versioned DDL cho mọi layer.
 
-- POC-05 reuse POC-03 source/entry-point schema và path dependency; không sửa POC-03 semantics.
-- POC-04 không bị thay đổi source code trong milestone này; POC-04 regression vẫn PASS sau khi thêm POC-05.
-- Migration hiện là draft dùng live SQLAlchemy metadata `create_all/drop_all`; cần chuyển thành immutable DDL khi scaffold production.
-- Lexicographic stable-key ordering là assumption của thin slice; production source adapter cần cung cấp cursor/order contract rõ ràng.
-- Chưa kiểm chứng multi-host clock skew thực, network partition, broker durability, backpressure, scheduler fairness dài hạn, benchmark resource, ARM64 Docker image hoặc production authentication.
-- PostgreSQL trust auth/synthetic data chỉ dành cho local PoC; không dùng production.
+Các giới hạn còn lại: chưa có scheduler production, broker, lease renewal daemon, fencing/concurrent ownership engine phân tán, automatic orphan cleanup, parser sandbox, OCR, live source/API, VPS benchmark hoặc Ubuntu x86-64 validation.
 
-## 9. Files chính
+## 8. Danh sách file thay đổi
 
-- `src/poc05_job_queue/core.py`, `schema.py`, `config.py`, `db.py`, `cli.py`
-- `migrations/versions/0001_poc03_baseline.py`, `0002_poc05_job_queue.py`
-- `tests/test_queue.py`, `tests/test_crash_recovery.py`, `tests/crash_worker.py`, `tests/test_z_migration.py`
-- `pyproject.toml`, `uv.lock`, `Dockerfile`, `docker-compose.yml`, `fixtures/manifest.json`
-- `README.md`, `FAILURE_INJECTION_MATRIX.md`, `RECOVERY_RUNBOOK.md`
+- `experiments/poc-05-job-queue/README.md`
+- `experiments/poc-05-job-queue/POC_REPORT.md`
+- `experiments/poc-05-job-queue/QUEUE_DECISION.md`
+- `experiments/poc-05-job-queue/CONCURRENCY_MATRIX.md`
+- `experiments/poc-05-job-queue/FAILURE_INJECTION_MATRIX.md`
+- `experiments/poc-05-job-queue/RECOVERY_RUNBOOK.md`
+- `experiments/poc-05-job-queue/FIXTURE_MANIFEST.md`
+- `experiments/poc-05-job-queue/pyproject.toml`, `uv.lock`, `Dockerfile`, `docker-compose.yml`, `alembic.ini`
+- `experiments/poc-05-job-queue/migrations/`
+- `experiments/poc-05-job-queue/src/poc05_queue/`
+- `experiments/poc-05-job-queue/tests/`
 
-## 10. Trạng thái milestone
+Remote acceptance comparison: 12 remote POC-05 scenarios đều **Already covered** bởi canonical Mac tests (claim exclusivity/fencing, idempotent enqueue, concurrent scope claim, retry identity/token, stale reclaim, heartbeat, checkpoint gap/no-skip, migration roundtrip và ba crash scenarios). Không có remote POC-05 scenario cần port độc lập; các remote POC-04 watermark scenarios được **Ported/retained through ancestry** và đã chạy trong 28-test suite. Remote queue code được **Superseded** vì khác semantic model, không phải vì test count.
 
-POC-05 đạt **PASS có điều kiện** cho Gate A experimental acceptance trên Linux x86-64 host-native. Acceptance Docker-image/x86-64 và native ARM64 chưa được tuyên bố do blocker môi trường; production readiness chưa thuộc milestone. Milestone kế tiếp theo roadmap là **POC-02 — PDF parsing, OCR tiếng Việt và parser isolation**, sau đó POC-08/09/10 theo Gate B/C và POC-06/07 theo dependency sản phẩm.
+Integration branch này được chuẩn bị cho commit/push sau khi staged-scope review hoàn tất; không merge vào `main` trong checkpoint này.

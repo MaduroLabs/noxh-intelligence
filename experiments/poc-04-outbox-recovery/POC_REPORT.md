@@ -4,14 +4,20 @@
 
 POC-04 experimental vertical slice **PASS có điều kiện trên MacBook Air M3 ARM64** với Docker native ARM64, Python 3.12, PostgreSQL 19 thật, volume dedicated và hard-crash subprocess tests.
 
-- POC-01 final regression: **61 tests PASS**.
+- POC-01 final regression: **63 tests PASS**.
 - POC-03 regression: **19 tests PASS**.
 - POC-04 remediation suite: **28 tests PASS**; crash matrix **A–J: 10/10 PASS**.
 - Alembic downgrade `head -> base -> head`: **PASS**.
 - `uv lock --check`: **PASS**.
 - `git diff --check`: **PASS**.
 
-Đây là bằng chứng experimental, không phải production application, exactly-once transport hay benchmark VPS. Final suite đã được chạy lại trên Linux x86-64 của Codex Cloud bằng Python host và PostgreSQL 19 container; Docker test-image build bị **BLOCKED** bởi certificate của môi trường khi `pip` tải `uv`, nên không gọi đây là Docker-image PASS. Không live collect, không gọi API có phí hoặc dùng broker ngoài; POC-05 được đánh giá ở workspace riêng.
+Đây là bằng chứng experimental, không phải production application, exactly-once transport hay benchmark VPS. Kết quả Linux x86-64 bên dưới là historical evidence; Gate A reconciliation hiện tại chạy lại source integrated trên Docker cached images `linux/arm64`, không suy diễn thành Linux x86-64 validation. Fresh Docker rebuild hiện bị **BLOCKED** ở Docker Desktop digest/credential resolution sau khi resolve base digest; không gọi đây là fresh-build PASS. Không live collect, không gọi API có phí hoặc dùng broker ngoài.
+
+## Gate A reconciliation update — 2026-12-28
+
+- Remote commit `9de159e` đã có trong ancestry của integration branch, vì vậy không cherry-pick lặp. Hai regression watermark mới (`tampered scope association` và `success without durable outbox`) được giữ nguyên và chạy lại; POC-04 integrated suite đạt **28/28 PASS** trên PostgreSQL 19 native ARM64.
+- Các validation path observation/source-item/content-version/link, association integrity, outbox delivery, consumer receipt và protected mutation vẫn là POC-04 contract; chúng tương thích với bridge canonical của POC-05 Mac.
+- Không thay đổi migration history POC-04 trong reconciliation. POC-05 giữ migration chain riêng; các giới hạn migration POC-04 historical bên dưới vẫn còn hiệu lực.
 
 ## 1. Lịch sử preflight và phạm vi
 
@@ -22,7 +28,8 @@ POC-04 experimental vertical slice **PASS có điều kiện trên MacBook Air M
 | Mac POC-01 final targeted remediation | 61 | 19 | Regression hiện tại của POC-01/03 |
 | POC-04 trước remediation này | 10 | — | Historical baseline của POC-04 |
 | POC-04 final remediation historical | 26 | — | Mac ARM64; kết quả trước independent review |
-| POC-04 independent review remediation | 28 | 10/10 | Codex Cloud Linux x86-64 host; PostgreSQL 19 container |
+| POC-04 independent review remediation | 28 | 10/10 | Historical Codex Cloud Linux x86-64 host; PostgreSQL 19 container |
+| Gate A integrated ARM64 regression | 63 | 19 | Docker cached ARM64 images + PostgreSQL 19; POC-04 source integrated |
 
 Các kết quả historical và current được phân biệt theo platform. Cloud x86-64 là host-native test run; Docker test-image build chưa hoàn tất do lỗi certificate của môi trường.
 
@@ -165,13 +172,13 @@ Kết quả crash matrix: **10/10 PASS**.
 | Historical host/runtime | MacBook Air M3 ARM64; Python 3.12; Docker native ARM64 |
 | Current host/runtime | Codex Cloud Linux x86-64; Python 3.12.14; Docker server `29.9.2` amd64 |
 | Current database | PostgreSQL 19 thật trong container; dedicated port `55434` |
-| Docker test-image build | **BLOCKED**: `pip` trong `python:3.12-slim-bookworm` không xác thực certificate proxy khi tải `uv==0.9.17`; không sửa Dockerfile để che blocker |
+| Fresh Docker test-image build | **BLOCKED**: Docker Desktop treo ở digest/credential resolution sau khi resolve base digest; không gọi cached-image validation là fresh-build PASS |
 | Dedicated DB guard | Parsed URL; database `noxh_poc04`, user `poc04`, explicit opt-in |
-| POC-01 | 61 PASS |
+| POC-01 | 63 PASS |
 | POC-03 | 19 PASS |
 | POC-04 | 28 PASS |
 | Migration | `downgrade base` rồi `upgrade head`: PASS |
-| Lockfile | `uv lock --check`: PASS |
+| Lockfile | `uv lock --check`: PASS cho POC-01/03/04/05; integrated source được chép vào Python 3.12 ARM64 containers |
 | Live collection | Không chạy |
 | Lost durable intent | 0 trong crash/atomicity assertions |
 | Duplicate protected mutation | 0 trong duplicate/crash assertions |

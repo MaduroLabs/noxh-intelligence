@@ -2,12 +2,14 @@
 
 **Phiên bản:** 0.1  
 **Ngày:** 2026-12-15  
-**Trạng thái:** Kế hoạch và trạng thái cập nhật đến 2026-12-26
+**Trạng thái:** Kế hoạch và trạng thái cập nhật đến 2026-12-28
 **Mục tiêu:** Thu thập bằng chứng để chốt Tech Stack theo từng quyết định và rủi ro  
 
 > Các bảng dưới là kế hoạch/acceptance định hướng; không tự suy diễn production readiness từ test của PoC. Không có live collection, credentials, API có phí hoặc VPS production trong repository.
 
-> **Implementation update:** POC-01, POC-03 và POC-04 đã có artifacts/test reports trong `experiments/`; POC-04 đã qua independent review remediation. POC-05 đã được triển khai trong `experiments/poc-05-job-queue/` với 12 test host-native, 3 hard-crash scenarios và migration round-trip PASS trên PostgreSQL 19 Linux x86-64. Docker test-image hiện BLOCKED bởi certificate proxy; ARM64 POC-05 chưa chạy. POC-02 là milestone tiếp theo theo dependency roadmap.
+> **Implementation update:** Gate A đã được reconcile trên nhánh integration riêng. POC-01 chạy 63 tests, POC-03 19 tests, POC-04 28 tests (gồm hai watermark integrity regressions từ remote commit `9de159e`) và canonical Mac POC-05 chạy 26 tests trên PostgreSQL 19 native ARM64. Critical race/crash/bridge subset của POC-05 chạy lặp 3 lần không flaky. Remote POC-05 implementation được supersede; các migration history thử nghiệm không tương thích in-place. Fresh Docker rebuild còn warning do Docker Desktop digest/credential resolution, còn validation dùng cached ARM64 images với integrated source đã chép và kiểm chứng. Bước kế tiếp sau independent review là 8.3 Technology Stack Baseline Finalization, rồi Project Scaffolding; POC-02/POC-08 kích hoạt theo dependency gate của bản thân.
+
+> **Gate A reconciliation decision:** Giữ logical identity ổn định, cross-run reuse, association/provenance validation, canonical lock ordering, PostgreSQL `clock_timestamp()`, lease/fencing/stale protection, retry/DLQ/cancellation/needs_review, protected mutation/consumer receipt, POC-04 bridge/atomic ACK, collection checkpoint độc lập với processing watermark, durable coverage, late association recovery và reconciliation của implementation Mac. Giữ các remediation POC-04 remote đã có trong ancestry; không giữ hai queue implementation.
 
 ## 1. Nguyên tắc và gates
 
