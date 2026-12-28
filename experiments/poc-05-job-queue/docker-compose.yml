@@ -10,7 +10,7 @@ services:
     ports:
       - "127.0.0.1:55435:5432"
     volumes:
-      - noxh-poc05-pgdata-v19-r1:/var/lib/postgresql
+      - noxh-poc05-pgdata-v19-arm64-r1:/var/lib/postgresql
     networks:
       - noxh-poc05-net
     healthcheck:
@@ -35,8 +35,8 @@ services:
       - noxh-poc05-net
 
 volumes:
-  noxh-poc05-pgdata-v19-r1:
-    name: noxh-poc05-pgdata-v19-r1
+  noxh-poc05-pgdata-v19-arm64-r1:
+    name: noxh-poc05-pgdata-v19-arm64-r1
 
 networks:
   noxh-poc05-net:
