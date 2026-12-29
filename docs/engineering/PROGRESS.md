@@ -22,6 +22,8 @@ Documentation verification cho Task 8.3: `git diff --check` PASS; không cài de
 
 Independent artifact review sau execution MyDot bị phân loại `UNKNOWN` (2026-12-29): **PASS trong phạm vi documentation-only**. Cả `TECH_STACK_BASELINE.md` và thay đổi trong tài liệu này đã được đối chiếu với acceptance criteria 8.3, Architecture/Domain decisions và Gate A reports; các giới hạn cached Docker, cross-architecture, parser/OCR, backup/restore, resource benchmark, provider và migration vẫn được giữ rõ. Không phát hiện secret, PII, nội dung không liên quan hoặc claim production-readiness không có điều kiện. Owner approval cho baseline vẫn là **PENDING**; review artifact này không reconcile hay đánh dấu thành công execution MyDot trước đó.
 
+Owner acceptance (2026-12-29): **ACCEPTED for planning purposes** trong phạm vi documentation-only. Artifact acceptance vẫn tách biệt với execution MyDot lịch sử bị phân loại `UNKNOWN`; execution đó không được reconcile hay đánh dấu thành công bởi quyết định này. Tất cả 11 nhóm owner decision trong baseline vẫn là **PENDING** và phải được phê duyệt riêng trước các bước triển khai, provisioning, dữ liệu thật hoặc thay đổi vận hành. Project Scaffolding chưa bắt đầu.
+
 ## Current blockers
 
 - Fresh Docker rebuild trên Docker Desktop bị treo ở digest/credential resolution sau khi resolve base digest; cached ARM64 images được dùng với integrated source đã kiểm chứng, nên fresh build vẫn là warning chưa giải quyết.
